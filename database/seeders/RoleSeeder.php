@@ -3,7 +3,7 @@
 namespace Database\Seeders;
 
 use App\Models\Role;
-use Illuminate\Database\Console\Seeds\WithoutModelEvents;
+use App\Support\RolePermissions;
 use Illuminate\Database\Seeder;
 
 class RoleSeeder extends Seeder
@@ -20,12 +20,12 @@ class RoleSeeder extends Seeder
                 'description' => 'Full system access with all permissions',
                 'is_system' => true,
                 'permissions' => [
-                    'manage_users',
-                    'manage_roles',
-                    'manage_applications',
-                    'manage_sessions',
-                    'view_audit_logs',
-                    'manage_settings',
+                    RolePermissions::MANAGE_USERS,
+                    RolePermissions::MANAGE_ROLES,
+                    RolePermissions::MANAGE_APPLICATIONS,
+                    RolePermissions::MANAGE_SESSIONS,
+                    RolePermissions::VIEW_AUDIT_LOGS,
+                    RolePermissions::MANAGE_SETTINGS,
                 ],
             ],
             [
@@ -34,9 +34,9 @@ class RoleSeeder extends Seeder
                 'description' => 'Administrative access to manage users and applications',
                 'is_system' => true,
                 'permissions' => [
-                    'manage_users',
-                    'manage_applications',
-                    'view_audit_logs',
+                    RolePermissions::MANAGE_USERS,
+                    RolePermissions::MANAGE_APPLICATIONS,
+                    RolePermissions::VIEW_AUDIT_LOGS,
                 ],
             ],
             [
@@ -45,8 +45,8 @@ class RoleSeeder extends Seeder
                 'description' => 'Standard user with basic access',
                 'is_system' => true,
                 'permissions' => [
-                    'view_profile',
-                    'update_profile',
+                    RolePermissions::VIEW_PROFILE,
+                    RolePermissions::UPDATE_PROFILE,
                 ],
             ],
         ];

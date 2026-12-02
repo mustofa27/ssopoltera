@@ -14,8 +14,10 @@ class SsoSession extends Model
         'user_id',
         'application_id',
         'session_token',
-        'access_token',
-        'refresh_token',
+        'access_token_hash',
+        'refresh_token_hash',
+        'token_preview',
+        'scopes',
         'expires_at',
         'ip_address',
         'user_agent',
@@ -23,14 +25,30 @@ class SsoSession extends Model
     ];
 
     protected $casts = [
+        'scopes' => 'array',
         'expires_at' => 'datetime',
         'last_activity' => 'datetime',
     ];
 
     protected $hidden = [
-        'access_token',
-        'refresh_token',
+        'session_token',
+        'access_token_hash',
+        'refresh_token_hash',
     ];
+
+    public static function hashToken(string $plainToken): string
+    {
+        return hash('sha256', $plainToken);
+    }
+
+    public static function makePreview(string $plainToken): string
+    {
+        if (strlen($plainToken) <= 12) {
+            return $plainToken;
+        }
+
+        return substr($plainToken, 0, 8).'...'.substr($plainToken, -4);
+    }
 
     /**
      * Get the user that owns the session.
@@ -61,6 +79,6 @@ class SsoSession extends Model
      */
     public function isActive(): bool
     {
-        return !$this->isExpired();
+        return ! $this->isExpired();
     }
 }

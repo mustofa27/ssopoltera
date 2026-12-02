@@ -45,22 +45,20 @@ class DepartmentController extends Controller
             'is_active' => ['nullable', 'boolean'],
         ]);
 
-        Department::create([
+        $department = Department::create([
             'code' => strtoupper($validated['code']),
             'name' => $validated['name'],
             'head_user_id' => $validated['head_user_id'] ?? null,
             'is_active' => (bool) ($validated['is_active'] ?? false),
         ]);
 
-        $department = Department::where('code', strtoupper($validated['code']))->first();
-
         AuditLogger::log(
             event: 'organization.management',
             action: 'department_created',
             request: $request,
             targetType: Department::class,
-            targetId: $department?->id,
-            targetLabel: $department?->name
+            targetId: $department->id,
+            targetLabel: $department->name
         );
 
         return redirect()->route('departments.index')->with('success', 'Department created successfully.');
@@ -88,7 +86,7 @@ class DepartmentController extends Controller
     public function update(Request $request, Department $department): RedirectResponse
     {
         $validated = $request->validate([
-            'code' => ['required', 'string', 'max:50', 'unique:departments,code,' . $department->id],
+            'code' => ['required', 'string', 'max:50', 'unique:departments,code,'.$department->id],
             'name' => ['required', 'string', 'max:255'],
             'head_user_id' => ['nullable', 'exists:users,id'],
             'is_active' => ['nullable', 'boolean'],

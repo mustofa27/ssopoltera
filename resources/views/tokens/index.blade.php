@@ -51,8 +51,7 @@
                 <tbody>
                     @forelse($tokens as $token)
                         @php
-                            $rawToken = $token->access_token ?: $token->session_token;
-                            $tokenPreview = substr($rawToken, 0, 8) . '...' . substr($rawToken, -4);
+                            $tokenPreview = $token->token_preview ?: \App\Models\SsoSession::makePreview((string) $token->session_token);
                         @endphp
                         <tr>
                             <td>
@@ -62,7 +61,7 @@
                             <td>{{ optional($token->application)->name ?? 'Portal Session' }}</td>
                             <td>
                                 <div class="text-sm">{{ $tokenPreview }}</div>
-                                <div class="muted text-xs">{{ $token->access_token ? 'Access Token' : 'Session Token' }}</div>
+                                <div class="muted text-xs">{{ $token->access_token_hash ? 'Access Token' : 'Session Token' }}</div>
                             </td>
                             <td>
                                 <span class="text-sm">{{ optional($token->last_activity)->format('Y-m-d H:i') ?? '—' }}</span>

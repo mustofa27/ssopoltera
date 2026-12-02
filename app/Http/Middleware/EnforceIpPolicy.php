@@ -13,7 +13,7 @@ class EnforceIpPolicy
     /**
      * Handle an incoming request.
      *
-     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
+     * @param  Closure(Request): (Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
@@ -32,9 +32,16 @@ class EnforceIpPolicy
             abort(403, 'Access denied for your IP address.');
         }
 
-        if (($policy['enforce_allowlist'] ?? false) && count($allowlist) > 0 && ! $this->matchesAny($ipAddress, $allowlist)) {
-            $this->logDeniedIp($request, 'allowlist_missing', $ipAddress);
-            abort(403, 'Your IP address is not in the allowlist.');
+        if ($policy['enforce_allowlist'] ?? false) {
+            if (count($allowlist) === 0) {
+                $this->logDeniedIp($request, 'empty_allowlist', $ipAddress);
+                abort(403, 'IP allowlist is enforced, but no allowed IP addresses are configured.');
+            }
+
+            if (! $this->matchesAny($ipAddress, $allowlist)) {
+                $this->logDeniedIp($request, 'allowlist_missing', $ipAddress);
+                abort(403, 'Your IP address is not in the allowlist.');
+            }
         }
 
         return $next($request);

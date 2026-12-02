@@ -8,10 +8,11 @@ use App\Support\AuditLogger;
 use App\Support\SingleLogoutService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 
 class SsoBackchannelLogoutController extends Controller
 {
-    public function __invoke(Request $request): JsonResponse
+    public function __invoke(Request $request, SingleLogoutService $singleLogoutService): JsonResponse
     {
         $validated = $request->validate([
             'client_id' => ['required', 'string', 'max:255'],
@@ -68,6 +69,22 @@ class SsoBackchannelLogoutController extends Controller
             return response()->json(['message' => 'Request timestamp is out of allowed window.'], 422);
         }
 
+        $replayKey = 'sso:backchannel:replay:'.hash('sha256', $application->id.'|'.$providedSignature.'|'.$requestTime);
+
+        if (! Cache::add($replayKey, true, max(60, $maxSkewSeconds + 30))) {
+            AuditLogger::log(
+                event: 'sso.single_logout',
+                action: 'backchannel_rejected',
+                request: $request,
+                targetType: Application::class,
+                targetId: $application->id,
+                targetLabel: $application->slug,
+                metadata: ['reason' => 'replay_detected']
+            );
+
+            return response()->json(['message' => 'Duplicate backchannel logout request detected.'], 409);
+        }
+
         $user = User::query()
             ->when(! empty($validated['user_id']), fn ($query) => $query->where('id', (int) $validated['user_id']))
             ->when(! empty($validated['user_email']), fn ($query) => $query->where('email', $validated['user_email']))
@@ -77,7 +94,7 @@ class SsoBackchannelLogoutController extends Controller
             return response()->json(['message' => 'User not found.'], 404);
         }
 
-        $result = app(SingleLogoutService::class)->execute(
+        $result = $singleLogoutService->execute(
             user: $user,
             request: $request,
             method: 'backchannel',

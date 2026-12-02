@@ -3,8 +3,8 @@
 namespace App\Http\Controllers;
 
 use App\Models\AuditLog;
-use App\Models\User;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\View\View;
 
 class AuditLogController extends Controller
@@ -39,9 +39,17 @@ class AuditLogController extends Controller
             ->paginate(20)
             ->withQueryString();
 
-        $events = AuditLog::query()->select('event')->distinct()->orderBy('event')->pluck('event');
-        $actions = AuditLog::query()->select('action')->distinct()->orderBy('action')->pluck('action');
-        $targetTypes = AuditLog::query()->select('target_type')->whereNotNull('target_type')->distinct()->orderBy('target_type')->pluck('target_type');
+        $facets = Cache::remember('audit-logs:filter-facets', now()->addMinutes(5), function (): array {
+            return [
+                'events' => AuditLog::query()->select('event')->distinct()->orderBy('event')->pluck('event')->all(),
+                'actions' => AuditLog::query()->select('action')->distinct()->orderBy('action')->pluck('action')->all(),
+                'targetTypes' => AuditLog::query()->select('target_type')->whereNotNull('target_type')->distinct()->orderBy('target_type')->pluck('target_type')->all(),
+            ];
+        });
+
+        $events = collect($facets['events']);
+        $actions = collect($facets['actions']);
+        $targetTypes = collect($facets['targetTypes']);
 
         return view('audit-logs.index', compact('logs', 'search', 'event', 'action', 'targetType', 'events', 'actions', 'targetTypes'));
     }

@@ -4,9 +4,11 @@ namespace App\Http\Controllers;
 
 use App\Models\Application;
 use App\Models\Role;
+use App\Models\User;
 use App\Support\AuditLogger;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\View\View;
@@ -101,13 +103,28 @@ class ApplicationController extends Controller
         return redirect()->route('applications.view', $application)->with('success', 'Application created successfully.');
     }
 
-    public function view(Application $application): View
+    public function view(Application $application): Response
     {
-        $application->load('roles:id,name,slug', 'roles.users:id,name,email');
+        $application->load('roles:id,name,slug');
 
-        $effectiveUsers = $application->accessibleUsers();
+        $roleIds = $application->roles->pluck('id')->all();
+        $allowedUserTypes = collect($application->allowed_user_types ?? [])
+            ->filter()
+            ->values()
+            ->all();
 
-        return view('applications.view', compact('application', 'effectiveUsers'));
+        $effectiveUsers = User::query()
+            ->select(['id', 'name', 'email', 'user_type'])
+            ->whereHas('roles', fn ($query) => $query->whereIn('roles.id', $roleIds))
+            ->when(! empty($allowedUserTypes), fn ($query) => $query->whereIn('user_type', $allowedUserTypes))
+            ->orderBy('name')
+            ->paginate(20)
+            ->withQueryString();
+
+        return response()
+            ->view('applications.view', compact('application', 'effectiveUsers'))
+            ->header('Cache-Control', 'no-store')
+            ->header('Pragma', 'no-cache');
     }
 
     public function edit(Application $application): View
@@ -123,7 +140,7 @@ class ApplicationController extends Controller
     {
         $validationRules = [
             'name' => ['required', 'string', 'max:255'],
-            'slug' => ['required', 'string', 'max:255', 'alpha_dash', 'unique:applications,slug,' . $application->id],
+            'slug' => ['required', 'string', 'max:255', 'alpha_dash', 'unique:applications,slug,'.$application->id],
             'description' => ['nullable', 'string'],
             'redirect_uri' => ['required', 'url', 'max:255'],
             'logout_uri' => ['nullable', 'url', 'max:255'],

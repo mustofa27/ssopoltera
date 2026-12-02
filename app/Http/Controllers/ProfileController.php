@@ -4,16 +4,19 @@ namespace App\Http\Controllers;
 
 use App\Models\User;
 use App\Support\AuditLogger;
+use App\Support\PasswordPolicyService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
-use Illuminate\Validation\Rules\Password;
 use Illuminate\View\View;
 
 class ProfileController extends Controller
 {
+    public function __construct(
+        private readonly PasswordPolicyService $passwordPolicy
+    ) {}
+
     public function edit(Request $request): View
     {
         return view('profile.edit', [
@@ -59,41 +62,32 @@ class ProfileController extends Controller
         /** @var User $user */
         $user = $request->user();
 
-        $policy = config('security.password_policy', []);
-        $passwordRule = Password::min((int) ($policy['min_length'] ?? 10));
-
-        if ($policy['require_letters'] ?? true) {
-            $passwordRule = $passwordRule->letters();
-        }
-        if ($policy['require_mixed_case'] ?? true) {
-            $passwordRule = $passwordRule->mixedCase();
-        }
-        if ($policy['require_numbers'] ?? true) {
-            $passwordRule = $passwordRule->numbers();
-        }
-        if ($policy['require_symbols'] ?? true) {
-            $passwordRule = $passwordRule->symbols();
+        if (empty($user->password)) {
+            return redirect()->route('profile.edit')->with('error', 'Password management for this account is handled through Microsoft 365.');
         }
 
         $request->validate([
             'current_password' => ['required', 'string'],
-            'password' => ['required', 'confirmed', $passwordRule],
+            'password' => ['required', 'confirmed', $this->passwordPolicy->passwordRule()],
         ]);
 
-        if (! Hash::check($request->input('current_password'), (string) $user->password)) {
-            return back()->withErrors(['current_password' => 'Current password is incorrect.'])->withInput();
+        if (! Hash::check((string) $request->input('current_password'), (string) $user->password)) {
+            return back()->withErrors(['current_password' => 'Current password is incorrect.']);
         }
 
-        if ($this->isPasswordReused($user, $request->input('password'))) {
-            return back()->withErrors(['password' => 'Password cannot match your recent password history.'])->withInput();
+        $newPassword = (string) $request->input('password');
+
+        if ($this->passwordPolicy->isReused($user, $newPassword)) {
+            return back()->withErrors(['password' => 'Password cannot match your recent password history.']);
         }
 
         $user->update([
-            'password' => $request->input('password'),
+            'password' => $newPassword,
             'password_changed_at' => now(),
         ]);
 
-        $this->storePasswordHistory($user);
+        $this->passwordPolicy->recordHistory($user);
+        $request->session()->regenerate();
 
         AuditLogger::log(
             event: 'profile.update',
@@ -106,68 +100,5 @@ class ProfileController extends Controller
         );
 
         return redirect()->route('profile.edit')->with('success', 'Password changed successfully.');
-    }
-
-    private function isPasswordReused(User $user, string $plainPassword): bool
-    {
-        if (! empty($user->password) && Hash::check($plainPassword, $user->password)) {
-            return true;
-        }
-
-        $historyCount = (int) config('security.password_policy.history_count', 5);
-
-        if ($historyCount <= 0) {
-            return false;
-        }
-
-        $historyHashes = DB::table('user_password_histories')
-            ->where('user_id', $user->id)
-            ->orderByDesc('id')
-            ->limit($historyCount)
-            ->pluck('password');
-
-        foreach ($historyHashes as $hash) {
-            if (Hash::check($plainPassword, (string) $hash)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private function storePasswordHistory(User $user): void
-    {
-        if (empty($user->password)) {
-            return;
-        }
-
-        DB::table('user_password_histories')->insert([
-            'user_id' => $user->id,
-            'password' => $user->password,
-            'password_changed_at' => $user->password_changed_at ?? now(),
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
-
-        $historyCount = (int) config('security.password_policy.history_count', 5);
-
-        if ($historyCount <= 0) {
-            return;
-        }
-
-        $idsToKeep = DB::table('user_password_histories')
-            ->where('user_id', $user->id)
-            ->orderByDesc('id')
-            ->limit($historyCount)
-            ->pluck('id');
-
-        if ($idsToKeep->isEmpty()) {
-            return;
-        }
-
-        DB::table('user_password_histories')
-            ->where('user_id', $user->id)
-            ->whereNotIn('id', $idsToKeep)
-            ->delete();
     }
 }

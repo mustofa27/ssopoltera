@@ -22,6 +22,7 @@ class ReferenceDataController extends Controller
         $search = trim((string) $request->query('q', ''));
 
         $departments = Department::query()
+            ->with('head:id,name,email,nip,nrp')
             ->when($search !== '', function ($query) use ($search) {
                 $query->where(function ($innerQuery) use ($search) {
                     $innerQuery
@@ -49,6 +50,13 @@ class ReferenceDataController extends Controller
                 'code' => $department->code,
                 'name' => $department->name,
                 'is_active' => $department->is_active,
+                'head' => $department->head ? [
+                    'id' => $department->head->id,
+                    'name' => $department->head->name,
+                    'email' => $department->head->email,
+                    'nip' => $department->head->nip,
+                    'nrp' => $department->head->nrp,
+                ] : null,
             ])->values(),
             'meta' => [
                 'current_page' => $departments->currentPage(),
@@ -70,7 +78,10 @@ class ReferenceDataController extends Controller
         $search = trim((string) $request->query('q', ''));
 
         $programStudies = ProgramStudy::query()
-            ->with('department:id,code,name')
+            ->with([
+                'department:id,code,name',
+                'head:id,name,email,nip,nrp',
+            ])
             ->when($search !== '', function ($query) use ($search) {
                 $query->where(function ($innerQuery) use ($search) {
                     $innerQuery
@@ -102,6 +113,13 @@ class ReferenceDataController extends Controller
                     'name' => $programStudy->name,
                     'academic_degree' => $programStudy->academic_degree,
                     'is_active' => $programStudy->is_active,
+                    'head' => $programStudy->head ? [
+                        'id' => $programStudy->head->id,
+                        'name' => $programStudy->head->name,
+                        'email' => $programStudy->head->email,
+                        'nip' => $programStudy->head->nip,
+                        'nrp' => $programStudy->head->nrp,
+                    ] : null,
                     'department' => $programStudy->department ? [
                         'id' => $programStudy->department->id,
                         'code' => $programStudy->department->code,

@@ -84,6 +84,8 @@ php artisan serve
 - Use HTTPS and secure cookie/session settings
 - Configure Microsoft credentials and Graph access in `.env`
 - For tenant import, grant Microsoft Graph application permission such as `User.Read.All` or `Directory.Read.All` and use a real tenant ID in `MICROSOFT_TENANT_ID`
+- Run a persistent queue worker (`php artisan queue:work`) for asynchronous Microsoft Graph import/sync and Single Logout webhook notifications
+- Configure the Laravel scheduler cron (`* * * * * php artisan schedule:run >> /dev/null 2>&1`) so daily `sso:prune-expired` cleanup runs automatically
 - Run `php artisan optimize:clear` after deployment
 - Validate OAuth + SLO + profile-sync flows end-to-end
 

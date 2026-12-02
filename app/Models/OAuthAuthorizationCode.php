@@ -17,6 +17,8 @@ class OAuthAuthorizationCode extends Model
         'application_id',
         'code',
         'scopes',
+        'code_challenge',
+        'code_challenge_method',
         'expires_at',
         'used_at',
     ];
@@ -26,6 +28,15 @@ class OAuthAuthorizationCode extends Model
         'expires_at' => 'datetime',
         'used_at' => 'datetime',
     ];
+
+    protected $hidden = [
+        'code',
+    ];
+
+    public static function hashCode(string $plainCode): string
+    {
+        return hash('sha256', $plainCode);
+    }
 
     public function user(): BelongsTo
     {

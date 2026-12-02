@@ -56,6 +56,31 @@
         </div>
     @endif
 
+    @if(! empty($syncStatus) && is_array($syncStatus))
+        <div class="card mb-16" style="border-left:4px solid {{ ($syncStatus['status'] ?? '') === 'failed' ? '#dc2626' : (($syncStatus['status'] ?? '') === 'completed' ? '#16a34a' : '#2563eb') }};">
+            <div class="row-between">
+                <div style="min-width:0; flex:1;">
+                    @if(($syncStatus['status'] ?? '') === 'running')
+                        <div class="text-strong">Last bulk sync status: Running</div>
+                        <div class="muted text-sm mt-8" style="white-space:normal; overflow-wrap:anywhere; word-break:break-word;">Started at {{ $syncStatus['started_at'] ?? '-' }}. Refresh this page in a while to see the final summary.</div>
+                    @elseif(($syncStatus['status'] ?? '') === 'completed')
+                        @php $ss = $syncStatus['summary'] ?? []; @endphp
+                        <div class="text-strong">Last bulk sync status: Completed</div>
+                        <div class="muted text-sm mt-8" style="white-space:normal; overflow-wrap:anywhere; word-break:break-word;">
+                            Total: {{ $ss['total'] ?? 0 }}, Success: {{ $ss['success'] ?? 0 }}, Failed: {{ $ss['failed'] ?? 0 }}.
+                        </div>
+                    @else
+                        <div class="text-strong">Last bulk sync status: Failed</div>
+                        <div class="muted text-sm mt-8" style="white-space:normal; overflow-wrap:anywhere; word-break:break-word;">{{ $syncStatus['error'] ?? 'Unexpected sync error.' }}</div>
+                    @endif
+                </div>
+                <div class="badge {{ ($syncStatus['status'] ?? '') === 'failed' ? 'badge-red' : (($syncStatus['status'] ?? '') === 'completed' ? 'badge-green' : 'badge-blue') }}">
+                    {{ ucfirst((string) ($syncStatus['status'] ?? 'unknown')) }}
+                </div>
+            </div>
+        </div>
+    @endif
+
     <div class="grid grid-3 mb-16">
         <div class="card text-center p-14">
             <div class="text-xl">{{ $stats['linked'] }}</div>

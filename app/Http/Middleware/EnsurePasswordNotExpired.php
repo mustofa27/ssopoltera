@@ -14,11 +14,15 @@ class EnsurePasswordNotExpired
     /**
      * Handle an incoming request.
      *
-     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
+     * @param  Closure(Request): (Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
         if (! Auth::check()) {
+            return $next($request);
+        }
+
+        if ($request->routeIs('profile.edit', 'profile.password', 'logout')) {
             return $next($request);
         }
 
@@ -30,7 +34,7 @@ class EnsurePasswordNotExpired
 
         $user = $request->user();
 
-        if (! $user || empty($user->password)) {
+        if (! $user || empty($user->password) || ! empty($user->microsoft_id)) {
             return $next($request);
         }
 
@@ -48,11 +52,9 @@ class EnsurePasswordNotExpired
                 metadata: ['expiration_days' => $expirationDays]
             );
 
-            Auth::logout();
-            $request->session()->invalidate();
-            $request->session()->regenerateToken();
-
-            return redirect()->route('login')->with('error', 'Your password has expired. Please contact an administrator to reset your password.');
+            return redirect()
+                ->route('profile.edit')
+                ->with('error', 'Your password has expired. Please update your password to continue.');
         }
 
         return $next($request);

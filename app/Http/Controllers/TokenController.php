@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\SsoSession;
 use App\Support\AuditLogger;
+use App\Support\SingleLogoutService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
@@ -18,7 +19,9 @@ class TokenController extends Controller
         $tokens = SsoSession::query()
             ->with(['user', 'application'])
             ->when($search !== '', function ($query) use ($search) {
-                $query->where(function ($innerQuery) use ($search) {
+                $tokenHash = SsoSession::hashToken($search);
+
+                $query->where(function ($innerQuery) use ($search, $tokenHash) {
                     $innerQuery
                         ->whereHas('user', function ($userQuery) use ($search) {
                             $userQuery
@@ -31,7 +34,8 @@ class TokenController extends Controller
                                 ->orWhere('slug', 'like', "%{$search}%");
                         })
                         ->orWhere('session_token', 'like', "%{$search}%")
-                        ->orWhere('access_token', 'like', "%{$search}%");
+                        ->orWhere('token_preview', 'like', "%{$search}%")
+                        ->orWhere('access_token_hash', $tokenHash);
                 });
             })
             ->when($status === 'active', fn ($query) => $query->where('expires_at', '>', now()))
@@ -73,12 +77,17 @@ class TokenController extends Controller
         return back()->with('success', 'Token expiration updated successfully.');
     }
 
-    public function destroy(SsoSession $session): RedirectResponse
+    public function destroy(SsoSession $session, SingleLogoutService $singleLogoutService): RedirectResponse
     {
         $targetUser = $session->user;
         $sessionId = $session->id;
+        $isPortalSession = $session->application_id === null;
 
         $session->delete();
+
+        if ($isPortalSession && $targetUser) {
+            $singleLogoutService->invalidateWebSessionsForUser($targetUser->id);
+        }
 
         AuditLogger::log(
             event: 'token.management',

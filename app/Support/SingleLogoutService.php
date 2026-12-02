@@ -2,16 +2,18 @@
 
 namespace App\Support;
 
+use App\Jobs\NotifyApplicationLogoutJob;
 use App\Models\Application;
 use App\Models\SsoSession;
 use App\Models\User;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class SingleLogoutService
 {
     /**
-     * Revoke all sessions for a user and notify connected applications.
+     * Revoke all sessions for a user and queue logout notifications to connected applications.
      *
      * @return array<string, mixed>
      */
@@ -32,73 +34,25 @@ class SingleLogoutService
             ->when($sourceApplicationId, fn ($query) => $query->where('id', '!=', $sourceApplicationId))
             ->whereNotNull('logout_uri')
             ->where('logout_uri', '!=', '')
-            ->get();
+            ->get(['id', 'slug', 'logout_uri']);
 
-        $notified = 0;
-        $failed = 0;
+        $occurredAt = now()->toIso8601String();
+        $queued = 0;
 
         foreach ($applications as $application) {
-            $payload = [
-                'event' => 'sso.single_logout',
-                'user_id' => $user->id,
-                'user_email' => $user->email,
-                'application_slug' => $application->slug,
-                'occurred_at' => now()->toIso8601String(),
-                'source' => config('app.url'),
-                'method' => $method,
-            ];
-
-            $signature = hash_hmac('sha256', json_encode($payload), $application->client_secret);
-
-            try {
-                $response = Http::timeout(5)
-                    ->acceptJson()
-                    ->withHeaders([
-                        'X-SSO-Event' => 'single_logout',
-                        'X-SSO-Signature' => $signature,
-                    ])
-                    ->post($application->logout_uri, $payload);
-
-                if ($response->successful()) {
-                    $notified++;
-                } else {
-                    $failed++;
-
-                    AuditLogger::log(
-                        event: 'sso.single_logout',
-                        action: 'notify_failed',
-                        request: $request,
-                        userId: $user->id,
-                        targetType: Application::class,
-                        targetId: $application->id,
-                        targetLabel: $application->slug,
-                        metadata: [
-                            'status' => $response->status(),
-                            'logout_uri' => $application->logout_uri,
-                        ]
-                    );
-                }
-            } catch (\Throwable $exception) {
-                $failed++;
-
-                AuditLogger::log(
-                    event: 'sso.single_logout',
-                    action: 'notify_failed',
-                    request: $request,
-                    userId: $user->id,
-                    targetType: Application::class,
-                    targetId: $application->id,
-                    targetLabel: $application->slug,
-                    metadata: [
-                        'error' => $exception->getMessage(),
-                        'logout_uri' => $application->logout_uri,
-                    ]
-                );
-            }
+            NotifyApplicationLogoutJob::dispatch(
+                applicationId: $application->id,
+                userId: $user->id,
+                userEmail: $user->email,
+                method: $method,
+                occurredAt: $occurredAt,
+            );
+            $queued++;
         }
 
         $revokedCount = $sessions->count();
         SsoSession::query()->where('user_id', $user->id)->delete();
+        $revokedWebSessions = $this->invalidateWebSessionsForUser($user->id);
 
         AuditLogger::log(
             event: 'sso.single_logout',
@@ -111,15 +65,49 @@ class SingleLogoutService
             metadata: [
                 'method' => $method,
                 'revoked_sessions' => $revokedCount,
-                'notified_applications' => $notified,
-                'failed_notifications' => $failed,
+                'revoked_web_sessions' => $revokedWebSessions,
+                'queued_notifications' => $queued,
             ]
         );
 
         return [
             'revoked_sessions' => $revokedCount,
-            'notified_applications' => $notified,
-            'failed_notifications' => $failed,
+            'revoked_web_sessions' => $revokedWebSessions,
+            'notified_applications' => $queued,
+            'queued_notifications' => $queued,
+            'failed_notifications' => 0,
         ];
+    }
+
+    public function invalidateWebSessionsForUser(int $userId): int
+    {
+        if (config('session.driver') !== 'database') {
+            return 0;
+        }
+
+        $table = (string) config('session.table', 'sessions');
+
+        if (! Schema::hasTable($table)) {
+            return 0;
+        }
+
+        return DB::table($table)->where('user_id', $userId)->delete();
+    }
+
+    public function invalidateAllWebSessions(?string $exceptSessionId = null): int
+    {
+        if (config('session.driver') !== 'database') {
+            return 0;
+        }
+
+        $table = (string) config('session.table', 'sessions');
+
+        if (! Schema::hasTable($table)) {
+            return 0;
+        }
+
+        return DB::table($table)
+            ->when($exceptSessionId !== null && $exceptSessionId !== '', fn ($query) => $query->where('id', '!=', $exceptSessionId))
+            ->delete();
     }
 }

@@ -3,7 +3,10 @@
 @section('content')
     <div class="card mb-16">
         <div class="row-between">
-            <h2 class="heading-reset">Audit Logs</h2>
+            <div>
+                <h2 class="heading-reset">Audit Logs</h2>
+                <p class="muted text-sm mt-4" style="margin-bottom:0;">Track authentication events, OAuth decisions, and administrative changes.</p>
+            </div>
         </div>
     </div>
 
@@ -53,8 +56,30 @@
                 </thead>
                 <tbody>
                     @forelse($logs as $log)
+                        @php
+                            $actionLower = strtolower((string) $log->action);
+                            $actionBadge = match (true) {
+                                str_contains($actionLower, 'fail')
+                                    || str_contains($actionLower, 'block')
+                                    || str_contains($actionLower, 'denied')
+                                    || str_contains($actionLower, 'reject')
+                                    || str_contains($actionLower, 'revok')
+                                    || str_contains($actionLower, 'delete')
+                                    || str_contains($actionLower, 'deactivat') => 'badge-red',
+                                str_contains($actionLower, 'success')
+                                    || str_contains($actionLower, 'creat')
+                                    || str_contains($actionLower, 'issu')
+                                    || str_contains($actionLower, 'complet')
+                                    || str_contains($actionLower, 'activat') => 'badge-green',
+                                str_contains($actionLower, 'expir')
+                                    || str_contains($actionLower, 'regenerat')
+                                    || str_contains($actionLower, 'updat')
+                                    || str_contains($actionLower, 'refresh') => 'badge-amber',
+                                default => 'badge-blue',
+                            };
+                        @endphp
                         <tr>
-                            <td>{{ $log->created_at?->format('Y-m-d H:i:s') }}</td>
+                            <td class="mono">{{ $log->created_at?->format('Y-m-d H:i:s') }}</td>
                             <td>
                                 @if($log->user)
                                     <div class="text-strong">{{ $log->user->name }}</div>
@@ -63,21 +88,21 @@
                                     <span class="muted">System / Guest</span>
                                 @endif
                             </td>
-                            <td>{{ $log->event }}</td>
-                            <td><span class="badge badge-blue">{{ $log->action }}</span></td>
+                            <td><span class="code-pill">{{ $log->event }}</span></td>
+                            <td><span class="badge {{ $actionBadge }}">{{ $log->action }}</span></td>
                             <td>
-                                <div>{{ $log->target_label ?: '—' }}</div>
+                                <div class="text-strong">{{ $log->target_label ?: '—' }}</div>
                                 <div class="muted text-xs">
                                     {{ $log->target_type ? class_basename($log->target_type) : '—' }}
                                     {{ $log->target_id ? '#' . $log->target_id : '' }}
                                 </div>
                             </td>
-                            <td>{{ $log->ip_address ?: '—' }}</td>
+                            <td class="mono">{{ $log->ip_address ?: '—' }}</td>
                             <td>
                                 @if(! empty($log->metadata))
-                                    <details>
-                                        <summary class="muted">View</summary>
-                                        <pre class="text-xs">{{ json_encode($log->metadata, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) }}</pre>
+                                    <details class="details-json">
+                                        <summary>Inspect JSON</summary>
+                                        <pre>{{ json_encode($log->metadata, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) }}</pre>
                                     </details>
                                 @else
                                     <span class="muted">—</span>
@@ -86,7 +111,7 @@
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="7" class="muted">No audit logs found.</td>
+                            <td colspan="7" class="muted text-center p-20">No audit logs found.</td>
                         </tr>
                     @endforelse
                 </tbody>

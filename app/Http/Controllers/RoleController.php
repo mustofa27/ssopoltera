@@ -4,30 +4,15 @@ namespace App\Http\Controllers;
 
 use App\Models\Role;
 use App\Support\AuditLogger;
+use App\Support\RolePermissions;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Illuminate\View\View;
 
 class RoleController extends Controller
 {
-    /**
-     * @return array<int, string>
-     */
-    private function availablePermissions(): array
-    {
-        return [
-            'manage_users',
-            'manage_roles',
-            'manage_applications',
-            'manage_sessions',
-            'view_audit_logs',
-            'manage_settings',
-            'view_profile',
-            'update_profile',
-        ];
-    }
-
     public function index(Request $request): View
     {
         $search = trim((string) $request->query('q', ''));
@@ -52,7 +37,7 @@ class RoleController extends Controller
 
     public function create(): View
     {
-        $permissions = $this->availablePermissions();
+        $permissions = RolePermissions::all();
 
         return view('roles.create', compact('permissions'));
     }
@@ -64,14 +49,14 @@ class RoleController extends Controller
             'slug' => ['nullable', 'string', 'max:255', 'alpha_dash', 'unique:roles,slug'],
             'description' => ['nullable', 'string'],
             'permissions' => ['nullable', 'array'],
-            'permissions.*' => ['string'],
+            'permissions.*' => ['string', Rule::in(RolePermissions::all())],
         ]);
 
         $role = Role::create([
             'name' => $validated['name'],
             'slug' => $validated['slug'] ?? Str::slug($validated['name']),
             'description' => $validated['description'] ?? null,
-            'permissions' => array_values($validated['permissions'] ?? []),
+            'permissions' => array_values(array_unique($validated['permissions'] ?? [])),
             'is_system' => false,
         ]);
 
@@ -90,26 +75,42 @@ class RoleController extends Controller
 
     public function edit(Role $role): View
     {
-        $permissions = $this->availablePermissions();
+        $permissions = RolePermissions::all();
 
         return view('roles.edit', compact('role', 'permissions'));
     }
 
     public function update(Request $request, Role $role): RedirectResponse
     {
+        $slugRules = $role->is_system
+            ? ['nullable', 'string', 'max:255']
+            : ['required', 'string', 'max:255', 'alpha_dash', 'unique:roles,slug,'.$role->id];
+
         $validated = $request->validate([
-            'name' => ['required', 'string', 'max:255', 'unique:roles,name,' . $role->id],
-            'slug' => ['required', 'string', 'max:255', 'alpha_dash', 'unique:roles,slug,' . $role->id],
+            'name' => ['required', 'string', 'max:255', 'unique:roles,name,'.$role->id],
+            'slug' => $slugRules,
             'description' => ['nullable', 'string'],
             'permissions' => ['nullable', 'array'],
-            'permissions.*' => ['string'],
+            'permissions.*' => ['string', Rule::in(RolePermissions::all())],
         ]);
+
+        $permissions = array_values(array_unique($validated['permissions'] ?? []));
+
+        if ($role->is_system && $role->slug === 'super-admin') {
+            $missingCore = array_diff(RolePermissions::superAdminRequired(), $permissions);
+
+            if (! empty($missingCore)) {
+                return back()
+                    ->withInput()
+                    ->withErrors(['permissions' => 'Super Admin must retain core administrative permissions ('.implode(', ', RolePermissions::superAdminRequired()).').']);
+            }
+        }
 
         $role->update([
             'name' => $validated['name'],
-            'slug' => $validated['slug'],
+            'slug' => $role->is_system ? $role->slug : $validated['slug'],
             'description' => $validated['description'] ?? null,
-            'permissions' => array_values($validated['permissions'] ?? []),
+            'permissions' => $permissions,
         ]);
 
         AuditLogger::log(
@@ -142,8 +143,10 @@ class RoleController extends Controller
         }
 
         $roleLabel = $role->slug;
+        $roleId = $role->id;
 
         $role->users()->detach();
+        $role->applications()->detach();
         $role->delete();
 
         AuditLogger::log(
@@ -151,7 +154,7 @@ class RoleController extends Controller
             action: 'deleted',
             request: request(),
             targetType: Role::class,
-            targetId: $role->id,
+            targetId: $roleId,
             targetLabel: $roleLabel
         );
 

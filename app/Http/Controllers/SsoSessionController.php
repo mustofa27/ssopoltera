@@ -4,8 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\SsoSession;
 use App\Models\User;
-use App\Models\Application;
 use App\Support\AuditLogger;
+use App\Support\SingleLogoutService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
@@ -20,12 +20,17 @@ class SsoSessionController extends Controller
         $query = SsoSession::query()
             ->with(['user', 'application'])
             ->when($search !== '', function ($q) use ($search) {
-                $q->whereHas('user', function ($uq) use ($search) {
-                    $uq->where('name', 'like', "%{$search}%")
-                       ->orWhere('email', 'like', "%{$search}%");
-                })->orWhereHas('application', function ($aq) use ($search) {
-                    $aq->where('name', 'like', "%{$search}%");
-                })->orWhere('ip_address', 'like', "%{$search}%");
+                $q->where(function ($inner) use ($search) {
+                    $inner
+                        ->whereHas('user', function ($uq) use ($search) {
+                            $uq->where('name', 'like', "%{$search}%")
+                                ->orWhere('email', 'like', "%{$search}%");
+                        })
+                        ->orWhereHas('application', function ($aq) use ($search) {
+                            $aq->where('name', 'like', "%{$search}%");
+                        })
+                        ->orWhere('ip_address', 'like', "%{$search}%");
+                });
             })
             ->when($status === 'active', fn ($q) => $q->where('expires_at', '>', now()))
             ->when($status === 'expired', fn ($q) => $q->where('expires_at', '<=', now()))
@@ -34,26 +39,32 @@ class SsoSessionController extends Controller
             ->withQueryString();
 
         $stats = [
-            'total'   => SsoSession::count(),
-            'active'  => SsoSession::where('expires_at', '>', now())->count(),
+            'total' => SsoSession::count(),
+            'active' => SsoSession::where('expires_at', '>', now())->count(),
             'expired' => SsoSession::where('expires_at', '<=', now())->count(),
         ];
 
         return view('sessions.index', compact('query', 'search', 'status', 'stats'));
     }
 
-    public function destroy(SsoSession $session): RedirectResponse
+    public function destroy(SsoSession $session, SingleLogoutService $singleLogoutService): RedirectResponse
     {
         $targetUser = $session->user;
+        $sessionId = $session->id;
+        $isPortalSession = $session->application_id === null;
 
         $session->delete();
+
+        if ($isPortalSession && $targetUser) {
+            $singleLogoutService->invalidateWebSessionsForUser($targetUser->id);
+        }
 
         AuditLogger::log(
             event: 'session.management',
             action: 'revoked',
             request: request(),
             targetType: SsoSession::class,
-            targetId: $session->id,
+            targetId: $sessionId,
             targetLabel: $targetUser?->email,
             metadata: ['scope' => 'single']
         );
@@ -61,7 +72,7 @@ class SsoSessionController extends Controller
         return back()->with('success', 'Session revoked successfully.');
     }
 
-    public function destroyAll(Request $request): RedirectResponse
+    public function destroyAll(Request $request, SingleLogoutService $singleLogoutService): RedirectResponse
     {
         $scope = $request->input('scope', 'expired'); // expired | all | user
 
@@ -82,8 +93,8 @@ class SsoSessionController extends Controller
         }
 
         if ($scope === 'all') {
-            $deleted = SsoSession::count();
-            SsoSession::truncate();
+            $deleted = SsoSession::query()->delete();
+            $revokedWebSessions = $singleLogoutService->invalidateAllWebSessions($request->session()->getId());
 
             AuditLogger::log(
                 event: 'session.management',
@@ -92,7 +103,11 @@ class SsoSessionController extends Controller
                 targetType: SsoSession::class,
                 targetId: null,
                 targetLabel: null,
-                metadata: ['scope' => 'all', 'deleted' => $deleted]
+                metadata: [
+                    'scope' => 'all',
+                    'deleted' => $deleted,
+                    'revoked_web_sessions' => $revokedWebSessions,
+                ]
             );
 
             return back()->with('success', "Cleared all {$deleted} session(s).");
@@ -100,7 +115,8 @@ class SsoSessionController extends Controller
 
         $userId = $request->input('user_id');
         if ($userId) {
-            $deleted = SsoSession::where('user_id', $userId)->delete();
+            $deleted = SsoSession::where('user_id', (int) $userId)->delete();
+            $revokedWebSessions = $singleLogoutService->invalidateWebSessionsForUser((int) $userId);
 
             AuditLogger::log(
                 event: 'session.management',
@@ -109,7 +125,11 @@ class SsoSessionController extends Controller
                 targetType: User::class,
                 targetId: (int) $userId,
                 targetLabel: null,
-                metadata: ['scope' => 'user', 'deleted' => $deleted]
+                metadata: [
+                    'scope' => 'user',
+                    'deleted' => $deleted,
+                    'revoked_web_sessions' => $revokedWebSessions,
+                ]
             );
 
             return back()->with('success', "Revoked {$deleted} session(s) for the user.");

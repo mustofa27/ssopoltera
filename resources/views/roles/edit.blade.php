@@ -15,7 +15,10 @@
                 </div>
                 <div>
                     <label class="label" for="slug">Slug</label>
-                    <input class="input" id="slug" type="text" name="slug" value="{{ old('slug', $role->slug) }}" required>
+                    <input class="input" id="slug" type="text" name="slug" value="{{ old('slug', $role->slug) }}" {{ $role->is_system ? 'readonly' : 'required' }}>
+                    @if($role->is_system)
+                        <div class="muted text-xs mt-4">System role slugs cannot be changed.</div>
+                    @endif
                 </div>
             </div>
 

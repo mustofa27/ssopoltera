@@ -16,7 +16,7 @@ use Illuminate\View\View;
 
 class LoginController extends Controller
 {
-    public function show(): View
+    public function show(): View|RedirectResponse
     {
         if (Auth::check()) {
             return redirect()->route('dashboard');
@@ -133,6 +133,8 @@ class LoginController extends Controller
 
         if (! $user->is_active) {
             Auth::logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
 
             AuditLogger::log(
                 event: 'auth.login',
@@ -159,13 +161,13 @@ class LoginController extends Controller
         ]);
 
         SsoSession::create([
-            'user_id'        => $user->id,
+            'user_id' => $user->id,
             'application_id' => null,
-            'session_token'  => Str::random(64),
-            'expires_at'     => now()->addHours(8),
-            'ip_address'     => $request->ip(),
-            'user_agent'     => $request->userAgent(),
-            'last_activity'  => now(),
+            'session_token' => Str::random(64),
+            'expires_at' => now()->addHours(8),
+            'ip_address' => $request->ip(),
+            'user_agent' => $request->userAgent(),
+            'last_activity' => now(),
         ]);
 
         AuditLogger::log(

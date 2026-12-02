@@ -84,7 +84,7 @@
     </div>
 
     <div class="card">
-        <h3 class="heading-top-reset">Effective Users</h3>
+        <h3 class="heading-top-reset">Effective Users ({{ $effectiveUsers->total() }})</h3>
         @if($effectiveUsers->isEmpty())
             <p class="muted">No users inherit access from the selected roles.</p>
         @else
@@ -93,6 +93,7 @@
                     <li>{{ $user->name }} <span class="muted">({{ $user->email }})</span></li>
                 @endforeach
             </ul>
+            <div class="mt-14">{{ $effectiveUsers->links() }}</div>
         @endif
     </div>
 

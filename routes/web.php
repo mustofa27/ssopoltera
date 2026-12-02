@@ -1,13 +1,12 @@
 <?php
 
-use App\Http\Controllers\Auth\LoginController;
-use App\Http\Controllers\AuditLogController;
 use App\Http\Controllers\ApplicationController;
-use App\Http\Controllers\DepartmentController;
-use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\AuditLogController;
+use App\Http\Controllers\Auth\LoginController;
 use App\Http\Controllers\Auth\MicrosoftAuthController;
+use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\DepartmentController;
 use App\Http\Controllers\DirectionBoardController;
-use App\Http\Controllers\LecturerController;
 use App\Http\Controllers\OAuthController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\ProfileSyncController;
@@ -28,7 +27,9 @@ Route::get('/', function () {
 
 Route::middleware(['ip.policy', 'guest'])->group(function () {
     Route::get('/login', [LoginController::class, 'show'])->name('login');
-    Route::post('/login', [LoginController::class, 'authenticate'])->name('login.authenticate');
+    Route::post('/login', [LoginController::class, 'authenticate'])
+        ->middleware('throttle:login')
+        ->name('login.authenticate');
     Route::get('/admin/login', [LoginController::class, 'show']);
 });
 
@@ -39,6 +40,7 @@ Route::middleware('ip.policy')->group(function () {
 });
 
 Route::post('/sso/backchannel/logout', SsoBackchannelLogoutController::class)
+    ->middleware('throttle:sso-backchannel')
     ->withoutMiddleware([VerifyCsrfToken::class])
     ->name('sso.backchannel.logout');
 
@@ -47,10 +49,12 @@ Route::middleware(['ip.policy', 'auth', 'active', 'idle.timeout', 'password.expi
 });
 
 Route::post('/oauth/token', [OAuthController::class, 'token'])
+    ->middleware('throttle:oauth-token')
     ->withoutMiddleware([VerifyCsrfToken::class])
     ->name('oauth.token');
 
 Route::match(['GET', 'POST'], '/oauth/userinfo', [OAuthController::class, 'userinfo'])
+    ->middleware('throttle:oauth-userinfo')
     ->withoutMiddleware([VerifyCsrfToken::class])
     ->name('oauth.userinfo');
 
@@ -145,4 +149,3 @@ Route::middleware(['ip.policy', 'auth', 'active', 'idle.timeout', 'password.expi
 
     Route::post('/logout', [LoginController::class, 'logout'])->name('logout');
 });
-

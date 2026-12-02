@@ -10,6 +10,7 @@ use App\Models\UserAffiliation;
 use App\Support\AuditLogger;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 
@@ -25,7 +26,7 @@ class UserAffiliationController extends Controller
             'department' => $department,
             'programStudy' => null,
             'supportUnit' => null,
-            'users' => $this->userOptions(),
+            'selectedUsers' => $this->selectedUsersFromOldInput(),
             'primaryHint' => 'Set this only when the department should become the user\'s primary affiliation. For students and lecturers, use the program study attach flow for primary affiliation.',
         ]);
     }
@@ -33,7 +34,7 @@ class UserAffiliationController extends Controller
     public function storeForDepartment(Request $request, Department $department): RedirectResponse
     {
         $validated = $request->validate([
-            'user_ids'   => ['required', 'array', 'min:1'],
+            'user_ids' => ['required', 'array', 'min:1'],
             'user_ids.*' => ['required', 'exists:users,id'],
             'is_primary' => ['nullable', 'boolean'],
         ]);
@@ -45,7 +46,8 @@ class UserAffiliationController extends Controller
 
         foreach ($users as $user) {
             if ($isPrimary && $this->requiresProgramStudyPrimary($user)) {
-                $skipped[] = $user->email . ' (must use Program Studies for primary)';
+                $skipped[] = $user->email.' (must use Program Studies for primary)';
+
                 continue;
             }
 
@@ -57,7 +59,8 @@ class UserAffiliationController extends Controller
                 ->exists();
 
             if ($exists) {
-                $skipped[] = $user->email . ' (already attached)';
+                $skipped[] = $user->email.' (already attached)';
+
                 continue;
             }
 
@@ -67,10 +70,10 @@ class UserAffiliationController extends Controller
                 }
 
                 UserAffiliation::create([
-                    'user_id'          => $user->id,
-                    'department_id'    => $department->id,
+                    'user_id' => $user->id,
+                    'department_id' => $department->id,
                     'affiliation_type' => $this->resolveAffiliationType($user),
-                    'is_primary'       => $isPrimary,
+                    'is_primary' => $isPrimary,
                 ]);
 
                 if ($isPrimary) {
@@ -91,14 +94,14 @@ class UserAffiliationController extends Controller
             targetLabel: $department->name,
             metadata: [
                 'attached_count' => $attached,
-                'skipped'        => $skipped,
-                'is_primary'     => $isPrimary,
+                'skipped' => $skipped,
+                'is_primary' => $isPrimary,
             ]
         );
 
         $message = "Attached {$attached} user(s) to department.";
         if (count($skipped) > 0) {
-            $message .= ' Skipped: ' . implode(', ', $skipped);
+            $message .= ' Skipped: '.implode(', ', $skipped);
         }
 
         return redirect()->route('departments.index')->with(
@@ -119,7 +122,7 @@ class UserAffiliationController extends Controller
             'department' => $programStudy->department,
             'programStudy' => $programStudy,
             'supportUnit' => null,
-            'users' => $this->userOptions(),
+            'selectedUsers' => $this->selectedUsersFromOldInput(),
             'primaryHint' => 'If set as primary, the user\'s previous primary affiliation will be replaced.',
         ]);
     }
@@ -134,7 +137,7 @@ class UserAffiliationController extends Controller
             'department' => null,
             'programStudy' => null,
             'supportUnit' => $supportUnit,
-            'users' => $this->userOptions(),
+            'selectedUsers' => $this->selectedUsersFromOldInput(),
             'primaryHint' => 'If set as primary, the user\'s previous primary affiliation will be replaced.',
         ]);
     }
@@ -142,7 +145,7 @@ class UserAffiliationController extends Controller
     public function storeForSupportUnit(Request $request, SupportUnit $supportUnit): RedirectResponse
     {
         $validated = $request->validate([
-            'user_ids'   => ['required', 'array', 'min:1'],
+            'user_ids' => ['required', 'array', 'min:1'],
             'user_ids.*' => ['required', 'exists:users,id'],
             'is_primary' => ['nullable', 'boolean'],
         ]);
@@ -160,7 +163,8 @@ class UserAffiliationController extends Controller
                 ->exists();
 
             if ($exists) {
-                $skipped[] = $user->email . ' (already attached)';
+                $skipped[] = $user->email.' (already attached)';
+
                 continue;
             }
 
@@ -197,7 +201,7 @@ class UserAffiliationController extends Controller
 
         $message = "Attached {$attached} user(s) to support unit.";
         if (count($skipped) > 0) {
-            $message .= ' Skipped: ' . implode(', ', $skipped);
+            $message .= ' Skipped: '.implode(', ', $skipped);
         }
 
         return redirect()->route('support-units.index')->with(
@@ -209,7 +213,7 @@ class UserAffiliationController extends Controller
     public function storeForProgramStudy(Request $request, ProgramStudy $programStudy): RedirectResponse
     {
         $validated = $request->validate([
-            'user_ids'   => ['required', 'array', 'min:1'],
+            'user_ids' => ['required', 'array', 'min:1'],
             'user_ids.*' => ['required', 'exists:users,id'],
             'is_primary' => ['nullable', 'boolean'],
         ]);
@@ -227,7 +231,8 @@ class UserAffiliationController extends Controller
                 ->exists();
 
             if ($exists) {
-                $skipped[] = $user->email . ' (already attached)';
+                $skipped[] = $user->email.' (already attached)';
+
                 continue;
             }
 
@@ -237,11 +242,11 @@ class UserAffiliationController extends Controller
                 }
 
                 UserAffiliation::create([
-                    'user_id'          => $user->id,
-                    'department_id'    => $programStudy->department_id,
+                    'user_id' => $user->id,
+                    'department_id' => $programStudy->department_id,
                     'program_study_id' => $programStudy->id,
                     'affiliation_type' => $this->resolveAffiliationType($user),
-                    'is_primary'       => $isPrimary,
+                    'is_primary' => $isPrimary,
                 ]);
 
                 if ($isPrimary) {
@@ -264,15 +269,15 @@ class UserAffiliationController extends Controller
             targetLabel: $programStudy->name,
             metadata: [
                 'attached_count' => $attached,
-                'skipped'        => $skipped,
-                'department_id'  => $programStudy->department_id,
-                'is_primary'     => $isPrimary,
+                'skipped' => $skipped,
+                'department_id' => $programStudy->department_id,
+                'is_primary' => $isPrimary,
             ]
         );
 
         $message = "Attached {$attached} user(s) to program study.";
         if (count($skipped) > 0) {
-            $message .= ' Skipped: ' . implode(', ', $skipped);
+            $message .= ' Skipped: '.implode(', ', $skipped);
         }
 
         return redirect()->route('program-studies.index')->with(
@@ -295,10 +300,21 @@ class UserAffiliationController extends Controller
         return $user->employee_type ?: 'employee';
     }
 
-    private function userOptions()
+    /**
+     * @return Collection<int, User>
+     */
+    private function selectedUsersFromOldInput()
     {
+        $oldIds = array_filter(array_map('intval', (array) old('user_ids', [])));
+
+        if ($oldIds === []) {
+            return collect();
+        }
+
         return User::query()
-            ->with(['primaryAffiliation.department', 'primaryAffiliation.programStudy'])
+            ->select(['id', 'name', 'email'])
+            ->with(['primaryAffiliation.department:id,name', 'primaryAffiliation.programStudy:id,name'])
+            ->whereIn('id', $oldIds)
             ->orderBy('name')
             ->get();
     }

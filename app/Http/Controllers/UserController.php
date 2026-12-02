@@ -8,20 +8,24 @@ use App\Models\Role;
 use App\Models\SupportUnit;
 use App\Models\User;
 use App\Support\AuditLogger;
+use App\Support\PasswordPolicyService;
+use App\Support\RolePermissions;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
-use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\Validator as ValidationValidator;
 use Illuminate\View\View;
 
 class UserController extends Controller
 {
+    public function __construct(
+        private readonly PasswordPolicyService $passwordPolicy
+    ) {}
+
     public function search(Request $request): JsonResponse
     {
         $query = trim((string) $request->query('q', ''));
@@ -32,6 +36,7 @@ class UserController extends Controller
 
         $users = User::query()
             ->select(['id', 'name', 'email'])
+            ->with(['primaryAffiliation.department:id,name', 'primaryAffiliation.programStudy:id,name'])
             ->where(function ($innerQuery) use ($query) {
                 $innerQuery
                     ->where('name', 'like', "%{$query}%")
@@ -40,12 +45,19 @@ class UserController extends Controller
             ->orderBy('name')
             ->limit(15)
             ->get()
-            ->map(fn (User $user): array => [
-                'id' => $user->id,
-                'name' => $user->name,
-                'email' => $user->email,
-                'label' => $user->name . ' (' . $user->email . ')',
-            ])
+            ->map(function (User $user): array {
+                $affiliation = $user->primaryAffiliation?->programStudy?->name
+                    ?? $user->primaryAffiliation?->department?->name
+                    ?? 'No primary affiliation';
+
+                return [
+                    'id' => $user->id,
+                    'name' => $user->name,
+                    'email' => $user->email,
+                    'affiliation' => $affiliation,
+                    'label' => $user->name.' ('.$user->email.')',
+                ];
+            })
             ->values();
 
         return response()->json(['data' => $users]);
@@ -80,36 +92,41 @@ class UserController extends Controller
         return view('users.index', compact('users', 'search'));
     }
 
-    public function create(): View
+    public function create(Request $request): View
     {
-        return view('users.create', $this->formOptions());
+        return view('users.create', $this->formOptions($request->user()));
     }
 
     public function store(Request $request): RedirectResponse
     {
         $validated = $this->validateUser($request);
+        $this->guardPrivilegedRoleAssignment($request, $validated['roles'] ?? []);
 
-        $user = User::create([
-            'name' => $validated['name'],
-            'email' => $validated['email'],
-            'password' => $validated['password'] ?? null,
-            'password_changed_at' => ! empty($validated['password']) ? now() : null,
-            'department' => $this->resolveDepartmentName($validated),
-            'job_title' => $validated['job_title'] ?? null,
-            'user_type' => $validated['user_type'],
-            'employee_type' => $validated['employee_type'] ?? null,
-            'nip' => $validated['nip'] ?? null,
-            'nrp' => $validated['nrp'] ?? null,
-            'is_active' => (bool) ($validated['is_active'] ?? false),
-            'email_verified_at' => now(),
-        ]);
+        $user = DB::transaction(function () use ($validated): User {
+            $user = User::create([
+                'name' => $validated['name'],
+                'email' => $validated['email'],
+                'password' => $validated['password'] ?? null,
+                'password_changed_at' => ! empty($validated['password']) ? now() : null,
+                'department' => $this->resolveDepartmentName($validated),
+                'job_title' => $validated['job_title'] ?? null,
+                'user_type' => $validated['user_type'],
+                'employee_type' => $validated['employee_type'] ?? null,
+                'nip' => $validated['nip'] ?? null,
+                'nrp' => $validated['nrp'] ?? null,
+                'is_active' => (bool) ($validated['is_active'] ?? false),
+                'email_verified_at' => now(),
+            ]);
 
-        $user->roles()->sync($validated['roles'] ?? []);
-        $this->syncAffiliations($user, $validated);
+            $user->roles()->sync($validated['roles'] ?? []);
+            $this->syncAffiliations($user, $validated);
 
-        if (! empty($validated['password'])) {
-            $this->storePasswordHistory($user);
-        }
+            if (! empty($validated['password'])) {
+                $this->passwordPolicy->recordHistory($user);
+            }
+
+            return $user;
+        });
 
         AuditLogger::log(
             event: 'user.management',
@@ -121,15 +138,17 @@ class UserController extends Controller
             metadata: [
                 'user_type' => $user->user_type,
                 'employee_type' => $user->employee_type,
-                'roles' => $user->roles->pluck('slug')->all(),
+                'roles' => $user->roles()->pluck('slug')->all(),
             ]
         );
 
         return redirect()->route('users.index')->with('success', 'User created successfully.');
     }
 
-    public function edit(User $user): View
+    public function edit(Request $request, User $user): View
     {
+        $this->guardPrivilegedTargetUser($request, $user);
+
         $user->load([
             'roles',
             'affiliations.supportUnit',
@@ -138,37 +157,42 @@ class UserController extends Controller
             'primaryAffiliation.supportUnit',
         ]);
 
-        return view('users.edit', array_merge($this->formOptions(), compact('user')));
+        return view('users.edit', array_merge($this->formOptions($request->user()), compact('user')));
     }
 
     public function update(Request $request, User $user): RedirectResponse
     {
+        $this->guardPrivilegedTargetUser($request, $user);
+
         $validated = $this->validateUser($request, $user);
+        $this->guardPrivilegedRoleAssignment($request, $validated['roles'] ?? [], $user);
 
-        $user->fill([
-            'name' => $validated['name'],
-            'email' => $validated['email'],
-            'department' => $this->resolveDepartmentName($validated),
-            'job_title' => $validated['job_title'] ?? null,
-            'user_type' => $validated['user_type'],
-            'employee_type' => $validated['employee_type'] ?? null,
-            'nip' => $validated['nip'] ?? null,
-            'nrp' => $validated['nrp'] ?? null,
-            'is_active' => (bool) ($validated['is_active'] ?? false),
-        ]);
+        DB::transaction(function () use ($user, $validated): void {
+            $user->fill([
+                'name' => $validated['name'],
+                'email' => $validated['email'],
+                'department' => $this->resolveDepartmentName($validated),
+                'job_title' => $validated['job_title'] ?? null,
+                'user_type' => $validated['user_type'],
+                'employee_type' => $validated['employee_type'] ?? null,
+                'nip' => $validated['nip'] ?? null,
+                'nrp' => $validated['nrp'] ?? null,
+                'is_active' => (bool) ($validated['is_active'] ?? false),
+            ]);
 
-        if (! empty($validated['password'])) {
-            $user->password = $validated['password'];
-            $user->password_changed_at = now();
-        }
+            if (! empty($validated['password'])) {
+                $user->password = $validated['password'];
+                $user->password_changed_at = now();
+            }
 
-        $user->save();
-        $user->roles()->sync($validated['roles'] ?? []);
-        $this->syncAffiliations($user, $validated);
+            $user->save();
+            $user->roles()->sync($validated['roles'] ?? []);
+            $this->syncAffiliations($user, $validated);
 
-        if (! empty($validated['password'])) {
-            $this->storePasswordHistory($user);
-        }
+            if (! empty($validated['password'])) {
+                $this->passwordPolicy->recordHistory($user);
+            }
+        });
 
         AuditLogger::log(
             event: 'user.management',
@@ -187,14 +211,32 @@ class UserController extends Controller
         return redirect()->route('users.index')->with('success', 'User updated successfully.');
     }
 
-    public function toggle(User $user): RedirectResponse
+    public function toggle(Request $request, User $user): RedirectResponse
     {
+        $this->guardPrivilegedTargetUser($request, $user);
+
+        if ($request->user()?->id === $user->id) {
+            return redirect()->route('users.index')->with('error', 'You cannot deactivate your own account.');
+        }
+
+        if ($user->is_active && $user->hasRole('super-admin')) {
+            $otherActiveSuperAdmins = User::query()
+                ->where('id', '!=', $user->id)
+                ->where('is_active', true)
+                ->whereHas('roles', fn ($query) => $query->where('slug', 'super-admin'))
+                ->count();
+
+            if ($otherActiveSuperAdmins === 0) {
+                return redirect()->route('users.index')->with('error', 'Cannot deactivate the last active Super Admin account.');
+            }
+        }
+
         $user->update(['is_active' => ! $user->is_active]);
 
         AuditLogger::log(
             event: 'user.management',
             action: $user->is_active ? 'activated' : 'deactivated',
-            request: request(),
+            request: $request,
             targetType: User::class,
             targetId: $user->id,
             targetLabel: $user->email,
@@ -204,13 +246,91 @@ class UserController extends Controller
         return redirect()->route('users.index')->with('success', 'User status updated.');
     }
 
+    private function canManagePrivilegedRoles(?User $actor): bool
+    {
+        if (! $actor) {
+            return false;
+        }
+
+        return $actor->hasRole('super-admin') || $actor->hasPermission(RolePermissions::MANAGE_ROLES);
+    }
+
+    private function isPrivilegedRole(Role $role): bool
+    {
+        return $role->slug === 'super-admin' || $role->hasPermission(RolePermissions::MANAGE_ROLES);
+    }
+
+    private function isPrivilegedUser(User $user): bool
+    {
+        $user->loadMissing('roles');
+
+        return $user->roles->contains(fn (Role $role): bool => $this->isPrivilegedRole($role));
+    }
+
+    private function guardPrivilegedTargetUser(Request $request, User $targetUser): void
+    {
+        if ($this->canManagePrivilegedRoles($request->user())) {
+            return;
+        }
+
+        if ($this->isPrivilegedUser($targetUser)) {
+            AuditLogger::log(
+                event: 'security.authorization',
+                action: 'privilege_escalation_blocked',
+                request: $request,
+                targetType: User::class,
+                targetId: $targetUser->id,
+                targetLabel: $targetUser->email,
+                metadata: ['reason' => 'privileged_target_user']
+            );
+
+            abort(403, 'You are not authorized to manage privileged accounts.');
+        }
+    }
+
+    /**
+     * @param  array<int, int|string>  $roleIds
+     */
+    private function guardPrivilegedRoleAssignment(Request $request, array $roleIds, ?User $targetUser = null): void
+    {
+        if ($this->canManagePrivilegedRoles($request->user()) || empty($roleIds)) {
+            return;
+        }
+
+        $selectedRoles = Role::query()->whereIn('id', $roleIds)->get();
+        $hasPrivilegedRole = $selectedRoles->contains(fn (Role $role): bool => $this->isPrivilegedRole($role));
+
+        if ($hasPrivilegedRole) {
+            AuditLogger::log(
+                event: 'security.authorization',
+                action: 'privilege_escalation_blocked',
+                request: $request,
+                targetType: User::class,
+                targetId: $targetUser?->id,
+                targetLabel: $targetUser?->email ?? (string) $request->input('email'),
+                metadata: [
+                    'reason' => 'privileged_role_assignment',
+                    'attempted_roles' => $selectedRoles->pluck('slug')->all(),
+                ]
+            );
+
+            abort(403, 'You are not authorized to assign privileged roles.');
+        }
+    }
+
     /**
      * @return array<string, mixed>
      */
-    private function formOptions(): array
+    private function formOptions(?User $actor = null): array
     {
+        $roles = Role::orderBy('name')->get();
+
+        if (! $this->canManagePrivilegedRoles($actor)) {
+            $roles = $roles->reject(fn (Role $role): bool => $this->isPrivilegedRole($role))->values();
+        }
+
         return [
-            'roles' => Role::orderBy('name')->get(),
+            'roles' => $roles,
             'departments' => Department::orderBy('name')->get(),
             'programStudies' => ProgramStudy::with('department')->orderBy('name')->get(),
             'supportUnits' => SupportUnit::orderBy('name')->get(),
@@ -234,7 +354,7 @@ class UserController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => ['required', 'string', 'max:255'],
             'email' => ['required', 'email', 'max:255', Rule::unique('users', 'email')->ignore($user?->id)],
-            'password' => $this->passwordRules(),
+            'password' => ['nullable', $this->passwordPolicy->passwordRule()],
             'job_title' => ['nullable', 'string', 'max:255'],
             'user_type' => ['required', Rule::in(['student', 'employee'])],
             'employee_type' => ['nullable', Rule::in(['lecturer', 'lab_technician', 'staff'])],
@@ -312,103 +432,12 @@ class UserController extends Controller
                 }
             }
 
-            if ($user && ! empty($data['password']) && $this->isPasswordReused($user, (string) $data['password'])) {
+            if ($user && ! empty($data['password']) && $this->passwordPolicy->isReused($user, (string) $data['password'])) {
                 $validator->errors()->add('password', 'Password cannot match your recent password history.');
             }
         });
 
         return $validator->validate();
-    }
-
-    /**
-     * @return array<int, string|Password>
-     */
-    private function passwordRules(): array
-    {
-        $policy = config('security.password_policy', []);
-
-        $rule = Password::min((int) ($policy['min_length'] ?? 10));
-
-        if ($policy['require_letters'] ?? true) {
-            $rule = $rule->letters();
-        }
-
-        if ($policy['require_mixed_case'] ?? true) {
-            $rule = $rule->mixedCase();
-        }
-
-        if ($policy['require_numbers'] ?? true) {
-            $rule = $rule->numbers();
-        }
-
-        if ($policy['require_symbols'] ?? true) {
-            $rule = $rule->symbols();
-        }
-
-        return ['nullable', $rule];
-    }
-
-    private function isPasswordReused(User $user, string $plainPassword): bool
-    {
-        if (! empty($user->password) && Hash::check($plainPassword, $user->password)) {
-            return true;
-        }
-
-        $historyCount = (int) config('security.password_policy.history_count', 5);
-
-        if ($historyCount <= 0) {
-            return false;
-        }
-
-        $historyHashes = DB::table('user_password_histories')
-            ->where('user_id', $user->id)
-            ->orderByDesc('id')
-            ->limit($historyCount)
-            ->pluck('password');
-
-        foreach ($historyHashes as $hash) {
-            if (Hash::check($plainPassword, (string) $hash)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private function storePasswordHistory(User $user): void
-    {
-        if (empty($user->password)) {
-            return;
-        }
-
-        DB::table('user_password_histories')->insert([
-            'user_id' => $user->id,
-            'password' => $user->password,
-            'password_changed_at' => $user->password_changed_at ?? now(),
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
-
-        $historyCount = (int) config('security.password_policy.history_count', 5);
-
-        if ($historyCount <= 0) {
-            return;
-        }
-
-        $idsToKeep = DB::table('user_password_histories')
-            ->where('user_id', $user->id)
-            ->orderByDesc('id')
-            ->limit($historyCount)
-            ->pluck('id');
-
-        if ($idsToKeep->isEmpty()) {
-            return;
-        }
-
-        DB::table('user_password_histories')
-            ->where('user_id', $user->id)
-            ->whereNotIn('id', $idsToKeep)
-            ->delete();
     }
 
     /**

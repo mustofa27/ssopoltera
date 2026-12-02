@@ -7,10 +7,16 @@ use App\Models\Role;
 use App\Models\User;
 use App\Models\UserAffiliation;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
 class MicrosoftProfileSyncService
 {
+    /**
+     * @var array<string, int>|null
+     */
+    private ?array $departmentMap = null;
+
     /**
      * @return array{total:int, created:int, updated:int, skipped:int, failed:int, message:?string, pages_processed:int, config_page_size:int, config_limit:int}
      */
@@ -42,6 +48,8 @@ class MicrosoftProfileSyncService
             return $summary;
         }
 
+        $this->preloadDepartments();
+
         $configuredImportLimit = (int) config('security.profile_sync.import_limit', 1500);
         $remaining = $configuredImportLimit > 0 ? $configuredImportLimit : -1;
         $nextUrl = $this->buildMicrosoftUsersImportUrl();
@@ -49,64 +57,68 @@ class MicrosoftProfileSyncService
             ->where('slug', (string) config('security.profile_sync.import_default_role_slug', 'user'))
             ->first();
 
-        while ($nextUrl !== null && ($remaining > 0 || $remaining === -1)) {
-            $summary['pages_processed']++;
-            $response = $this->fetchMicrosoftUsersPage($token, $nextUrl);
+        try {
+            while ($nextUrl !== null && ($remaining > 0 || $remaining === -1)) {
+                $summary['pages_processed']++;
+                $response = $this->fetchMicrosoftUsersPage($token, $nextUrl);
 
-            if (! $response->successful()) {
-                $graphErrorCode = (string) $response->json('error.code', '');
-                $graphErrorMessage = (string) $response->json('error.message', '');
+                if (! $response->successful()) {
+                    $graphErrorCode = (string) $response->json('error.code', '');
+                    $graphErrorMessage = (string) $response->json('error.message', '');
 
-                $summary['message'] = 'Graph users request failed with status ' . $response->status() . '.';
+                    $summary['message'] = 'Graph users request failed with status '.$response->status().'.';
 
-                if ($graphErrorCode !== '' || $graphErrorMessage !== '') {
-                    $detail = trim($graphErrorCode . ($graphErrorMessage !== '' ? ': ' . $graphErrorMessage : ''));
-                    $summary['message'] .= ' ' . $detail;
+                    if ($graphErrorCode !== '' || $graphErrorMessage !== '') {
+                        $detail = trim($graphErrorCode.($graphErrorMessage !== '' ? ': '.$graphErrorMessage : ''));
+                        $summary['message'] .= ' '.$detail;
+                    }
+
+                    $summary['failed']++;
+
+                    return $summary;
                 }
 
-                $summary['failed']++;
+                $body = $response->json();
+                $users = is_array($body) ? ($body['value'] ?? []) : [];
 
-                return $summary;
-            }
+                if (! is_array($users) || $users === []) {
+                    $nextUrl = null;
 
-            $body = $response->json();
-            $users = is_array($body) ? ($body['value'] ?? []) : [];
-
-            if (! is_array($users) || $users === []) {
-                $nextUrl = null;
-
-                continue;
-            }
-
-            foreach ($users as $payload) {
-                if ($remaining === 0) {
-                    break;
+                    continue;
                 }
 
-                $summary['total']++;
-                $result = $this->upsertMicrosoftUser($payload, $defaultRole);
-                $summary[$result]++;
+                foreach ($users as $payload) {
+                    if ($remaining === 0) {
+                        break;
+                    }
 
-                if ($remaining > 0) {
-                    $remaining--;
+                    $summary['total']++;
+                    $result = $this->upsertMicrosoftUser($payload, $defaultRole);
+                    $summary[$result]++;
+
+                    if ($remaining > 0) {
+                        $remaining--;
+                    }
                 }
+
+                $nextUrl = is_array($body) ? ($body['@odata.nextLink'] ?? null) : null;
+                $nextUrl = is_string($nextUrl) && $nextUrl !== '' ? $nextUrl : null;
             }
 
-            $nextUrl = is_array($body) ? ($body['@odata.nextLink'] ?? null) : null;
-            $nextUrl = is_string($nextUrl) && $nextUrl !== '' ? $nextUrl : null;
+            if ($summary['message'] === null && $nextUrl !== null && $remaining === 0) {
+                $summary['message'] = 'Import limit reached before processing the full Microsoft directory.';
+            }
+
+            return $summary;
+        } finally {
+            $this->departmentMap = null;
         }
-
-        if ($summary['message'] === null && $nextUrl !== null && $remaining === 0) {
-            $summary['message'] = 'Import limit reached before processing the full Microsoft directory.';
-        }
-
-        return $summary;
     }
 
     /**
      * @return array{success: bool, message: string}
      */
-    public function syncUser(User $user): array
+    public function syncUser(User $user, ?string $accessToken = null): array
     {
         if (! config('security.profile_sync.enabled', true)) {
             return ['success' => false, 'message' => 'Profile sync is disabled by configuration.'];
@@ -116,7 +128,7 @@ class MicrosoftProfileSyncService
             return ['success' => false, 'message' => 'User is not linked to Microsoft account.'];
         }
 
-        $token = $this->getGraphAccessToken();
+        $token = $accessToken ?? $this->getGraphAccessToken();
 
         if (! $token) {
             $user->forceFill([
@@ -129,7 +141,7 @@ class MicrosoftProfileSyncService
         $response = $this->fetchMicrosoftUser($token, $user->microsoft_id);
 
         if (! $response->successful()) {
-            $message = 'Graph user request failed with status ' . $response->status();
+            $message = 'Graph user request failed with status '.$response->status();
 
             $user->forceFill([
                 'microsoft_sync_error' => $message,
@@ -146,9 +158,9 @@ class MicrosoftProfileSyncService
         $incomingJobTitle = (string) ($payload['jobTitle'] ?? '');
 
         $emailToPersist = $user->email;
-        if ($incomingEmail !== '' && $incomingEmail !== $user->email) {
+        if ($incomingEmail !== '' && strcasecmp($incomingEmail, (string) $user->email) !== 0) {
             $duplicate = User::query()
-                ->where('email', $incomingEmail)
+                ->whereRaw('LOWER(email) = ?', [strtolower($incomingEmail)])
                 ->where('id', '!=', $user->id)
                 ->exists();
 
@@ -188,14 +200,25 @@ class MicrosoftProfileSyncService
             'failed' => 0,
         ];
 
-        foreach ($users as $user) {
-            $result = $this->syncUser($user);
+        if ($users->isEmpty()) {
+            return $summary;
+        }
 
-            if ($result['success']) {
-                $summary['success']++;
-            } else {
-                $summary['failed']++;
+        $token = config('security.profile_sync.enabled', true) ? $this->getGraphAccessToken() : null;
+        $this->preloadDepartments();
+
+        try {
+            foreach ($users as $user) {
+                $result = $this->syncUser($user, $token);
+
+                if ($result['success']) {
+                    $summary['success']++;
+                } else {
+                    $summary['failed']++;
+                }
             }
+        } finally {
+            $this->departmentMap = null;
         }
 
         return $summary;
@@ -209,6 +232,13 @@ class MicrosoftProfileSyncService
 
         if ($tenantId === '' || $clientId === '' || $clientSecret === '') {
             return null;
+        }
+
+        $cacheKey = 'microsoft:graph:token:'.hash('sha256', $tenantId.'|'.$clientId);
+        $cachedToken = Cache::get($cacheKey);
+
+        if (is_string($cachedToken) && $cachedToken !== '') {
+            return $cachedToken;
         }
 
         $response = Http::asForm()
@@ -226,7 +256,18 @@ class MicrosoftProfileSyncService
             return null;
         }
 
-        return (string) $response->json('access_token');
+        $token = (string) $response->json('access_token', '');
+
+        if ($token === '') {
+            return null;
+        }
+
+        $expiresIn = (int) $response->json('expires_in', 3600);
+        $ttlSeconds = max(60, min(3500, $expiresIn - 60));
+
+        Cache::put($cacheKey, $token, now()->addSeconds($ttlSeconds));
+
+        return $token;
     }
 
     private function fetchMicrosoftUser(string $accessToken, string $microsoftId): Response
@@ -248,7 +289,7 @@ class MicrosoftProfileSyncService
         $baseUrl = rtrim((string) config('security.profile_sync.graph_base_url', 'https://graph.microsoft.com/v1.0'), '/');
         $pageSize = min(999, max(1, (int) config('security.profile_sync.import_page_size', 100)));
 
-        return $baseUrl . '/users?$select=id,displayName,mail,userPrincipalName,department,jobTitle,userType,accountEnabled&$top=' . $pageSize;
+        return $baseUrl.'/users?$select=id,displayName,mail,userPrincipalName,department,jobTitle,userType,accountEnabled&$top='.$pageSize;
     }
 
     private function fetchMicrosoftUsersPage(string $accessToken, string $nextUrl): Response
@@ -319,7 +360,7 @@ class MicrosoftProfileSyncService
         $wasRecentlyCreated = false;
 
         if (! $user) {
-            $user = new User();
+            $user = new User;
             $wasRecentlyCreated = true;
         }
 
@@ -357,19 +398,39 @@ class MicrosoftProfileSyncService
         return $wasRecentlyCreated ? 'created' : 'updated';
     }
 
-    private function syncDepartmentAffiliation(User $user, string $departmentName): void
+    private function preloadDepartments(): void
     {
-        $normalizedDepartment = trim($departmentName);
+        $map = [];
 
-        if ($normalizedDepartment === '') {
-            return;
+        foreach (Department::query()->get(['id', 'name']) as $department) {
+            $map[strtolower(trim($department->name))] = $department->id;
         }
 
-        $department = Department::query()
-            ->whereRaw('LOWER(name) = ?', [strtolower($normalizedDepartment)])
-            ->first();
+        $this->departmentMap = $map;
+    }
 
-        if (! $department) {
+    private function resolveDepartmentIdByName(string $departmentName): ?int
+    {
+        $key = strtolower(trim($departmentName));
+
+        if ($key === '') {
+            return null;
+        }
+
+        if ($this->departmentMap !== null) {
+            return $this->departmentMap[$key] ?? null;
+        }
+
+        return Department::query()
+            ->whereRaw('LOWER(name) = ?', [$key])
+            ->value('id');
+    }
+
+    private function syncDepartmentAffiliation(User $user, string $departmentName): void
+    {
+        $departmentId = $this->resolveDepartmentIdByName($departmentName);
+
+        if ($departmentId === null) {
             return;
         }
 
@@ -379,8 +440,13 @@ class MicrosoftProfileSyncService
             : ($user->employee_type ?? 'employee');
 
         if ($primaryAffiliation) {
+            // Preserve department consistency when the primary affiliation is bound to a program study.
+            if ($primaryAffiliation->program_study_id !== null && (int) $primaryAffiliation->department_id !== $departmentId) {
+                return;
+            }
+
             $primaryAffiliation->update([
-                'department_id' => $department->id,
+                'department_id' => $departmentId,
                 'affiliation_type' => $affiliationType,
             ]);
 
@@ -389,7 +455,7 @@ class MicrosoftProfileSyncService
 
         UserAffiliation::create([
             'user_id' => $user->id,
-            'department_id' => $department->id,
+            'department_id' => $departmentId,
             'affiliation_type' => $affiliationType,
             'is_primary' => true,
         ]);

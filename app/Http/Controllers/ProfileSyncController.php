@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Jobs\ImportMicrosoftUsersJob;
+use App\Jobs\SyncMicrosoftUsersJob;
 use App\Models\User;
 use App\Support\AuditLogger;
 use App\Support\MicrosoftProfileSyncService;
@@ -9,7 +11,6 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\View\View;
-use Throwable;
 
 class ProfileSyncController extends Controller
 {
@@ -39,11 +40,12 @@ class ProfileSyncController extends Controller
         ];
 
         $importStatus = Cache::get($this->importStatusCacheKey($request->user()?->id));
+        $syncStatus = Cache::get($this->syncStatusCacheKey($request->user()?->id));
 
-        return view('profile-sync.index', compact('users', 'stats', 'search', 'importStatus'));
+        return view('profile-sync.index', compact('users', 'stats', 'search', 'importStatus', 'syncStatus'));
     }
 
-    public function importAll(Request $request, MicrosoftProfileSyncService $service): RedirectResponse
+    public function importAll(Request $request): RedirectResponse
     {
         $userId = $request->user()?->id;
         $cacheKey = $this->importStatusCacheKey($userId);
@@ -55,71 +57,26 @@ class ProfileSyncController extends Controller
             'error' => null,
         ], now()->addHours(2));
 
-        dispatch(function () use ($cacheKey, $userId) {
-            try {
-                $summary = app(MicrosoftProfileSyncService::class)->importAllMicrosoftUsers();
-                $existingStatus = Cache::get($cacheKey);
-                $startedAt = is_array($existingStatus)
-                    ? ($existingStatus['started_at'] ?? now()->toDateTimeString())
-                    : now()->toDateTimeString();
+        ImportMicrosoftUsersJob::dispatch($userId, $cacheKey);
 
-                Cache::put($cacheKey, [
-                    'status' => 'completed',
-                    'started_at' => $startedAt,
-                    'finished_at' => now()->toDateTimeString(),
-                    'summary' => $summary,
-                    'error' => null,
-                ], now()->addHours(2));
-
-                AuditLogger::log(
-                    event: 'profile.sync',
-                    action: 'import_all',
-                    request: null,
-                    userId: $userId,
-                    targetType: User::class,
-                    metadata: $summary
-                );
-            } catch (Throwable $e) {
-                $existingStatus = Cache::get($cacheKey);
-                $startedAt = is_array($existingStatus)
-                    ? ($existingStatus['started_at'] ?? now()->toDateTimeString())
-                    : now()->toDateTimeString();
-
-                Cache::put($cacheKey, [
-                    'status' => 'failed',
-                    'started_at' => $startedAt,
-                    'finished_at' => now()->toDateTimeString(),
-                    'summary' => null,
-                    'error' => $e->getMessage(),
-                ], now()->addHours(2));
-
-                AuditLogger::log(
-                    event: 'profile.sync',
-                    action: 'import_all_failed',
-                    request: null,
-                    userId: $userId,
-                    targetType: User::class,
-                    metadata: ['error' => $e->getMessage()]
-                );
-            }
-        })->afterResponse();
-
-        return back()->with('success', 'Microsoft import started in background. You can continue using this page and refresh to see final results.');
+        return back()->with('success', 'Microsoft tenant import has been queued. Refresh this page shortly to see the final summary.');
     }
 
-    public function syncAll(Request $request, MicrosoftProfileSyncService $service): RedirectResponse
+    public function syncAll(Request $request): RedirectResponse
     {
-        $summary = $service->syncAllMicrosoftUsers();
+        $userId = $request->user()?->id;
+        $cacheKey = $this->syncStatusCacheKey($userId);
 
-        AuditLogger::log(
-            event: 'profile.sync',
-            action: 'sync_all',
-            request: $request,
-            targetType: User::class,
-            metadata: $summary
-        );
+        Cache::put($cacheKey, [
+            'status' => 'running',
+            'started_at' => now()->toDateTimeString(),
+            'summary' => null,
+            'error' => null,
+        ], now()->addHours(2));
 
-        return back()->with('success', "Profile sync complete. Total: {$summary['total']}, Success: {$summary['success']}, Failed: {$summary['failed']}.");
+        SyncMicrosoftUsersJob::dispatch($userId, $cacheKey);
+
+        return back()->with('success', 'Microsoft profile synchronization has been queued. Refresh this page shortly to see the final summary.');
     }
 
     public function syncUser(Request $request, User $user, MicrosoftProfileSyncService $service): RedirectResponse
@@ -145,6 +102,11 @@ class ProfileSyncController extends Controller
 
     private function importStatusCacheKey(?int $userId): string
     {
-        return 'profile-sync:microsoft-import-status:' . ($userId ?? 'guest');
+        return 'profile-sync:microsoft-import-status:'.($userId ?? 'guest');
+    }
+
+    private function syncStatusCacheKey(?int $userId): string
+    {
+        return 'profile-sync:microsoft-sync-status:'.($userId ?? 'guest');
     }
 }

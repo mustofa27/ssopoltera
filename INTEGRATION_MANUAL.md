@@ -6,6 +6,7 @@ It covers:
 - Browser-based sign-in using OAuth 2.0 Authorization Code flow
 - Access token exchange
 - User profile retrieval
+- Lecturer, department, and study program API lists
 - Backchannel single logout
 - Application registration requirements in the SSO admin panel
 
@@ -60,6 +61,9 @@ Base domain for this environment: `https://sso.poltera.ac.id`.
 - Token endpoint: `POST https://sso.poltera.ac.id/oauth/token`
 - User info endpoint: `GET https://sso.poltera.ac.id/oauth/userinfo`
 - User info endpoint: `POST https://sso.poltera.ac.id/oauth/userinfo`
+- Lecturer list: `GET https://sso.poltera.ac.id/api/lecturers`
+- Department list: `GET https://sso.poltera.ac.id/api/departments`
+- Study program list: `GET https://sso.poltera.ac.id/api/program-studies`
 - Backchannel logout trigger: `POST https://sso.poltera.ac.id/sso/backchannel/logout`
 
 ## 4. Authorization Flow
@@ -85,10 +89,12 @@ Required query parameters:
 Optional query parameters:
 - `scope`
 - `state`
+- `code_challenge` (PKCE, 43–128 chars)
+- `code_challenge_method` (`S256` recommended, or `plain`; defaults to `S256` when `code_challenge` is provided)
 
 Current authorization rules enforced by SSO:
-- Client application must exist and be active.
-- `redirect_uri` must exactly match the registered redirect URI.
+- Client application must exist and be active (otherwise SSO renders an HTTP `400` error page instead of redirecting).
+- `redirect_uri` must exactly match the registered redirect URI (mismatches render an HTTP `400` error page to prevent open redirects).
 - User must already be authenticated in SSO or will be redirected to the SSO login page.
 - User account must still pass active-session and password-expiry checks enforced by SSO.
 - User must have access to the application through assigned roles.
@@ -174,7 +180,8 @@ curl -X POST "https://sso.poltera.ac.id/oauth/token" \
   -d "code=AUTHORIZATION_CODE" \
   -d "client_id=YOUR_CLIENT_ID" \
   -d "client_secret=YOUR_CLIENT_SECRET" \
-  -d "redirect_uri=YOUR_REGISTERED_REDIRECT_URI"
+  -d "redirect_uri=YOUR_REGISTERED_REDIRECT_URI" \
+  -d "code_verifier=OPTIONAL_PKCE_VERIFIER"
 ```
 
 Required form fields for authorization code grant:
@@ -184,16 +191,18 @@ Required form fields for authorization code grant:
 - `client_secret`
 - `redirect_uri`
 
+Optional form fields:
+- `code_verifier` (43–128 chars; **required** if `code_challenge` was sent to `/oauth/authorize`)
+
 Validation rules enforced by SSO:
 - Client must exist and be active.
 - `client_secret` must match exactly.
 - `redirect_uri` must match exactly.
-- Authorization code must belong to the same application.
-- Authorization code must be unused.
-- Authorization code must not be expired.
-- Authorized user type must still be allowed at token-exchange time.
+- Authorization code must belong to the same application, be unused (consumed atomically on first use), and not be expired.
+- If `code_challenge` was sent during authorization, `code_verifier` must verify against it (`S256` or `plain`).
+- Authorized user must still be active and retain role and user-type access to the application at token-exchange time.
 
-Successful response:
+Successful response (includes `Cache-Control: no-store` and `Pragma: no-cache` headers):
 
 ```json
 {
@@ -206,16 +215,18 @@ Successful response:
 ```
 
 Current token behavior:
-- `access_token` is issued and stored in the SSO session table.
+- Authorization codes, `access_token`, and `refresh_token` are hashed (SHA-256) at rest in SSO—plaintext tokens are returned only once in the token response.
 - `refresh_token` is issued and can be used to request a new access token.
-- Refresh token rotation is enabled. Each successful refresh returns a new refresh token.
+- Refresh token rotation is enabled. Each successful refresh returns a new access token and a new refresh token, invalidating the previous pair immediately.
 
 Current error responses:
 - `401 {"error":"invalid_client"}`
 - `400 {"error":"invalid_grant"}`
 - `400 {"error":"invalid_grant","error_description":"Redirect URI mismatch."}`
+- `400 {"error":"invalid_grant","error_description":"PKCE verification failed."}`
 - `400 {"error":"invalid_grant","error_description":"Refresh token expired."}`
-- `403 {"error":"access_denied","error_description":"User type is not allowed for this application."}`
+- `403 {"error":"access_denied","error_description":"User does not have active access to this application."}`
+- `429 Too Many Requests` (rate limit: `30 requests/minute` per `client_id` + IP)
 
 ### 6.1 Refresh Access Token
 
@@ -243,7 +254,7 @@ Validation rules enforced by SSO:
 - `client_secret` must match exactly.
 - `refresh_token` must belong to an active SSO session for the same application.
 - `refresh_token` age must be within `SECURITY_SSO_REFRESH_TOKEN_TTL_MINUTES`.
-- User type must still be allowed by the application configuration.
+- User must still be active and retain role and user-type access to the application.
 
 Successful refresh response:
 
@@ -253,13 +264,14 @@ Successful refresh response:
   "token_type": "Bearer",
   "expires_in": 3600,
   "refresh_token": "...",
-  "scope": ""
+  "scope": "openid profile email"
 }
 ```
 
 Implementation notes:
 - Replace both stored tokens in your client when refresh succeeds.
-- If refresh returns `invalid_grant`, restart login with authorization code flow.
+- Granted scopes from the original authorization are preserved in the refresh response.
+- If refresh returns `400 invalid_grant` or `403 access_denied`, clear the local session and restart login with the authorization code flow.
 
 ## 7. User Info Endpoint
 
@@ -337,10 +349,138 @@ Field source notes:
 - `organization.*` reflects only the user's primary affiliation (`is_primary = true`).
 - `affiliations` lists every organizational affiliation the user has, not just the primary one. Each entry always has `affiliation_type` and `is_primary`, plus only whichever of `department`, `program_study`, or `support_unit` are actually set on that affiliation — keys with no data are omitted rather than sent as `null`.
 
-Error response:
-- `401 {"error":"invalid_token"}` when token is missing, expired, or unknown
+Error responses:
+- `401 {"error":"invalid_token"}` when the token is missing, expired, unknown, or when the user has been deactivated or lost role/user-type access to the application.
+- `429 Too Many Requests` (rate limit: `60 requests/minute` per IP).
 
-## 8. Access Rules That Affect Login
+Responses include `Cache-Control: no-store` and `Pragma: no-cache` headers.
+
+## 8. Application Data API
+
+Registered applications can retrieve lecturer and organizational reference data using their application credentials. These endpoints do not require an end-user OAuth access token.
+
+### 8.1 Authentication
+
+Send both headers on every request:
+
+```text
+X-Client-Id: YOUR_CLIENT_ID
+X-Client-Secret: YOUR_CLIENT_SECRET
+```
+
+SSO requires that:
+- Both headers are present.
+- The client ID belongs to an existing application.
+- The application is active.
+- The client secret matches exactly.
+
+Keep `X-Client-Secret` on the server side only. Never expose it in browser code.
+
+### 8.2 Lecturer List
+
+Endpoint:
+
+```text
+GET https://sso.poltera.ac.id/api/lecturers
+```
+
+The endpoint returns users whose `user_type` is `employee` and `employee_type` is `lecturer`, ordered by name.
+
+Optional query parameters:
+- `q`: partial match against name, email, or NIP.
+- `per_page`: results per page; default `25`, minimum `1`, maximum `100`.
+- `page`: page number.
+
+Example:
+
+```bash
+curl -G "https://sso.poltera.ac.id/api/lecturers" \
+  -H "X-Client-Id: YOUR_CLIENT_ID" \
+  -H "X-Client-Secret: YOUR_CLIENT_SECRET" \
+  -H "Accept: application/json" \
+  --data-urlencode "q=budi" \
+  --data-urlencode "per_page=25"
+```
+
+Each lecturer contains:
+- `id`, `nip`, `name`, `email`, `job_title`, and `is_active`
+- `department`, `program_study`, and `support_unit` from the primary affiliation; each is nullable
+- `affiliations`, containing every affiliation and only the organizational keys that are set
+
+### 8.3 Department List
+
+Endpoint:
+
+```text
+GET https://sso.poltera.ac.id/api/departments
+```
+
+Optional query parameters:
+- `q`: partial match against department name or code.
+- `per_page`: results per page; default `25`, minimum `1`, maximum `100`.
+- `page`: page number.
+
+Each item contains `id`, `code`, `name`, `is_active`, and a nullable `head` object.
+
+### 8.4 Study Program List
+
+Endpoint:
+
+```text
+GET https://sso.poltera.ac.id/api/program-studies
+```
+
+Optional query parameters:
+- `q`: partial match against program name, code, or academic degree.
+- `per_page`: results per page; default `25`, minimum `1`, maximum `100`.
+- `page`: page number.
+
+Each item contains `id`, `department_id`, `code`, `name`, `academic_degree`, `is_active`, a nullable `department` object containing `id`, `code`, and `name`, and a nullable `head` object.
+
+The `head` object contains:
+
+```json
+{
+  "id": 42,
+  "name": "Department Head",
+  "email": "head@example.com",
+  "nip": "19850001",
+  "nrp": null
+}
+```
+
+`head` is `null` when no head is assigned or when the assigned user has been deleted.
+
+### 8.5 List Response and Errors
+
+All three endpoints return the same pagination envelope:
+
+```json
+{
+  "data": [],
+  "meta": {
+    "current_page": 1,
+    "per_page": 25,
+    "total": 0,
+    "last_page": 1
+  }
+}
+```
+
+Invalid or missing application credentials return:
+
+```json
+{
+  "error": "invalid_client",
+  "error_description": "Invalid application credentials."
+}
+```
+
+The missing-header variant uses `"Missing application credentials."` as the error description. Both responses have HTTP status `401`.
+
+Rate limit: `120 requests/minute` per `X-Client-Id` + IP (`429 Too Many Requests` when exceeded).
+
+## 9. Access Rules That Affect Login
 
 Even when your OAuth request is valid, SSO may deny authorization if the user is not permitted to access your application.
 
@@ -353,7 +493,7 @@ Practical example:
 - If your application is restricted to `employee`, a `student` user will receive `access_denied`.
 - If your application has no allowed user type restrictions configured, user type does not block access.
 
-## 9. Backchannel Logout Trigger
+## 10. Backchannel Logout Trigger
 
 External applications can ask SSO to revoke the user's SSO sessions and notify other connected applications.
 
@@ -379,7 +519,7 @@ At least one of these must be present:
 - `user_id`
 - `user_email`
 
-### 9.1 Signature requirement
+### 10.1 Signature requirement
 
 You must send header `X-SSO-Signature`.
 
@@ -400,38 +540,42 @@ Example header:
 X-SSO-Signature: <hex_hmac_signature>
 ```
 
-### 9.2 Timestamp requirement
+### 10.2 Timestamp and replay protection
 
-The request must include `timestamp` within the allowed skew window.
+The request must include `timestamp` within the allowed skew window:
+- Server setting: `SECURITY_SSO_BACKCHANNEL_MAX_SKEW_SECONDS` (default: `300`)
+- Replay protection: identical signed payloads (`application + signature + timestamp`) cannot be replayed within the skew window. Always generate a fresh `timestamp` for each distinct logout call and do not retry with the same signature after receiving `200` or `409`.
 
-Current server setting:
-- `SECURITY_SSO_BACKCHANNEL_MAX_SKEW_SECONDS`
-- Default: `300`
-
-### 9.3 Successful response
+### 10.3 Successful response
 
 ```json
 {
   "message": "Single logout completed.",
   "data": {
     "revoked_sessions": 3,
+    "revoked_web_sessions": 1,
     "notified_applications": 2,
+    "queued_notifications": 2,
     "failed_notifications": 0
   }
 }
 ```
 
-### 9.4 Possible error responses
+Note: Notifications to other connected applications' `logout_uri` endpoints are queued asynchronously with automatic retries.
+
+### 10.4 Possible error responses
 
 - `401 {"message":"Invalid client."}`
 - `401 {"message":"Invalid signature."}`
 - `404 {"message":"User not found."}`
+- `409 {"message":"Duplicate backchannel logout request detected."}`
 - `422 {"message":"Either user_id or user_email is required."}`
 - `422 {"message":"Request timestamp is out of allowed window."}`
+- `429 Too Many Requests` (rate limit: `30 requests/minute` per `client_id` + IP)
 
-## 10. Receiving Logout Notifications in Your Application
+## 11. Receiving Logout Notifications in Your Application
 
-If your application has `logout_uri` configured, SSO can notify your application when a single logout event occurs.
+If your application has `logout_uri` configured, SSO queues a webhook notification to your application when a single logout event occurs (with up to 3 delivery attempts and exponential backoff of `5s`, `15s`, `30s` on transport failures).
 
 The SSO server sends:
 - `POST` request to your configured `logout_uri`
@@ -455,15 +599,16 @@ Payload shape:
 
 Signature verification rule:
 - Compute HMAC SHA-256 of the raw JSON body using your `client_secret`
-- Compare it to `X-SSO-Signature`
+- Compare it to `X-SSO-Signature` using a constant-time comparison (`hash_equals`)
 
 Client application recommendations:
 - Verify the signature before taking action.
+- Make the endpoint **idempotent** (safe to receive more than once due to queue retries; return HTTP `200` even if the local session is already gone).
 - Revoke the local session immediately after verification.
-- Return HTTP 200 quickly.
+- Return HTTP `200` quickly (SSO uses a 5-second request timeout).
 - Avoid expensive processing inside the request cycle.
 
-## 11. Dashboard Launch Behavior
+## 12. Dashboard Launch Behavior
 
 In the SSO dashboard, the `Open App` button uses the base URL derived from the registered `redirect_uri`.
 
@@ -475,17 +620,18 @@ This means:
 - Your application should be reachable from the same origin as the registered callback URL.
 - The dashboard does not redirect users directly to the callback path.
 
-## 12. Security Recommendations
+## 13. Security Recommendations
 
 - Use HTTPS in staging and production.
 - Keep `client_secret` on the server side only.
 - Always validate OAuth `state` in the client callback.
-- Handle `error` and `error_description` in the callback before token exchange.
+- Use **PKCE (`code_challenge` with `S256` + `code_verifier`)** on all new or updated OAuth clients.
+- Handle `error` and `error_description` in the callback before token exchange, and handle `401`/`403`/`429` responses cleanly on token refresh and `userinfo` calls.
 - Log failed token exchanges, callback errors, and logout signature failures.
 - Rotate `client_secret` after regeneration in the SSO admin panel.
 - Keep your registered `redirect_uri` exact and stable.
 
-## 13. Integration Checklist
+## 14. Integration Checklist
 
 - Register the application in SSO.
 - Save the generated `client_id` and `client_secret`.
@@ -498,12 +644,13 @@ This means:
 - Exchange authorization code from the backend.
 - Use the access token to call `userinfo`.
 - Persist `sub` as the canonical external user key in your application.
+- Send application credentials in `X-Client-Id` and `X-Client-Secret` when calling the lecturer, department, or study program APIs.
+- Handle the `{data, meta}` pagination envelope and the `q` and `per_page` query parameters for list APIs.
 - Implement backchannel logout signing and verification if your app participates in single logout.
 
-## 14. Current Limitations
+## 15. Current Limitations
 
 - Authorization Code flow is implemented.
 - No OpenID discovery document is exposed.
 - No JWKS endpoint is exposed.
 - Access tokens are opaque session-backed tokens, not JWTs.
-- No OAuth endpoint currently returns organization head assignment fields (head of department/support unit/program study).

@@ -27,42 +27,45 @@
         <form method="POST" action="{{ $submitUrl }}">
             @csrf
 
-            <div class="mb-16">
-                @php
-                    $selectedUserIds = array_map('strval', (array) old('user_ids', []));
-                @endphp
-
+            <div class="mb-16" id="multi-user-picker" data-search-url="{{ route('users.search') }}">
                 <div class="row-between">
-                    <label class="label" for="user_search">Users</label>
+                    <label class="label" for="user_search">Search &amp; Select Users</label>
                     <div class="form-inline">
-                        <button class="btn btn-secondary btn-sm" type="button" id="select_all_users">Select All</button>
-                        <button class="btn btn-secondary btn-sm" type="button" id="clear_all_users">Clear</button>
+                        <button class="btn btn-secondary btn-sm" type="button" id="clear_all_users">Clear Selected</button>
                     </div>
                 </div>
 
-                <input
-                    class="input mb-12"
-                    id="user_search"
-                    type="text"
-                    placeholder="Search name, email, or current affiliation"
-                    autocomplete="off"
-                >
+                <div class="user-picker mb-12">
+                    <input
+                        class="input"
+                        id="user_search"
+                        type="text"
+                        placeholder="Type at least 2 characters (name or email) to search users"
+                        autocomplete="off"
+                    >
+                    <div id="multi_user_results" class="user-picker-results"></div>
+                </div>
 
-                <div id="users_picker" class="choice-group" style="max-height:280px; overflow:auto; padding:8px; border:1px solid #e5e7eb; border-radius:8px;">
-                    @foreach($users as $user)
+                <div class="label text-sm">Selected Users (<span id="selected_user_count">{{ $selectedUsers->count() }}</span>)</div>
+                <div id="selected_users_list" class="max-h-220">
+                    @forelse($selectedUsers as $user)
                         @php
                             $primaryAffiliation = $user->primaryAffiliation;
                             $currentAffiliation = $primaryAffiliation?->programStudy?->name
                                 ?? $primaryAffiliation?->department?->name
                                 ?? 'No primary affiliation';
-                            $selected = in_array((string) $user->id, $selectedUserIds, true);
-                            $searchText = strtolower($user->name . ' ' . $user->email . ' ' . $currentAffiliation);
                         @endphp
-                        <label class="choice-item" data-user-option="{{ $searchText }}" style="display:flex; width:100%; justify-content:flex-start; padding:6px 2px;">
-                            <input type="checkbox" name="user_ids[]" value="{{ $user->id }}" {{ $selected ? 'checked' : '' }}>
-                            <span>{{ $user->name }} — {{ $user->email }} — {{ $currentAffiliation }}</span>
-                        </label>
-                    @endforeach
+                        <div class="row-between mb-12" data-selected-user-id="{{ $user->id }}">
+                            <div>
+                                <div class="text-strong">{{ $user->name }}</div>
+                                <div class="muted text-xs">{{ $user->email }} — {{ $currentAffiliation }}</div>
+                                <input type="hidden" name="user_ids[]" value="{{ $user->id }}">
+                            </div>
+                            <button class="btn btn-secondary btn-sm js-remove-selected-user" type="button">Remove</button>
+                        </div>
+                    @empty
+                        <div class="muted text-sm" id="selected_users_empty">No users selected yet. Search above to add one or more users.</div>
+                    @endforelse
                 </div>
 
                 @error('user_ids')
@@ -91,44 +94,168 @@
 
     <script>
         (function () {
+            const container = document.getElementById('multi-user-picker');
             const searchInput = document.getElementById('user_search');
-            const optionRows = Array.from(document.querySelectorAll('[data-user-option]'));
-            const selectAllButton = document.getElementById('select_all_users');
+            const resultsBox = document.getElementById('multi_user_results');
+            const selectedList = document.getElementById('selected_users_list');
+            const selectedCount = document.getElementById('selected_user_count');
             const clearAllButton = document.getElementById('clear_all_users');
 
-            if (!searchInput || optionRows.length === 0 || !selectAllButton || !clearAllButton) {
+            if (! container || ! searchInput || ! resultsBox || ! selectedList || ! selectedCount) {
                 return;
             }
 
+            const searchUrl = container.getAttribute('data-search-url');
+            let timerId;
+            let activeRequest;
+
+            function updateCountAndEmptyState() {
+                const rows = selectedList.querySelectorAll('[data-selected-user-id]');
+                selectedCount.textContent = String(rows.length);
+
+                let emptyEl = document.getElementById('selected_users_empty');
+                if (rows.length === 0 && ! emptyEl) {
+                    emptyEl = document.createElement('div');
+                    emptyEl.id = 'selected_users_empty';
+                    emptyEl.className = 'muted text-sm';
+                    emptyEl.textContent = 'No users selected yet. Search above to add one or more users.';
+                    selectedList.appendChild(emptyEl);
+                } else if (rows.length > 0 && emptyEl) {
+                    emptyEl.remove();
+                }
+            }
+
+            function addSelectedUser(item) {
+                const userId = String(item.id ?? '');
+                if (! userId || selectedList.querySelector(`[data-selected-user-id="${CSS.escape(userId)}"]`)) {
+                    return;
+                }
+
+                const row = document.createElement('div');
+                row.className = 'row-between mb-12';
+                row.setAttribute('data-selected-user-id', userId);
+
+                const info = document.createElement('div');
+
+                const nameEl = document.createElement('div');
+                nameEl.className = 'text-strong';
+                nameEl.textContent = String(item.name ?? item.label ?? '');
+
+                const metaEl = document.createElement('div');
+                metaEl.className = 'muted text-xs';
+                metaEl.textContent = `${String(item.email ?? '')} — ${String(item.affiliation ?? 'No primary affiliation')}`;
+
+                const hidden = document.createElement('input');
+                hidden.type = 'hidden';
+                hidden.name = 'user_ids[]';
+                hidden.value = userId;
+
+                info.appendChild(nameEl);
+                info.appendChild(metaEl);
+                info.appendChild(hidden);
+
+                const removeBtn = document.createElement('button');
+                removeBtn.type = 'button';
+                removeBtn.className = 'btn btn-secondary btn-sm js-remove-selected-user';
+                removeBtn.textContent = 'Remove';
+
+                row.appendChild(info);
+                row.appendChild(removeBtn);
+                selectedList.appendChild(row);
+                updateCountAndEmptyState();
+            }
+
+            function renderResults(items) {
+                resultsBox.textContent = '';
+
+                if (! items.length) {
+                    const empty = document.createElement('div');
+                    empty.className = 'user-picker-empty';
+                    empty.textContent = 'No users found.';
+                    resultsBox.appendChild(empty);
+                    resultsBox.classList.add('show');
+                    return;
+                }
+
+                items.forEach(function (item) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'user-picker-option';
+                    button.textContent = `${String(item.name ?? '')} (${String(item.email ?? '')}) — ${String(item.affiliation ?? 'No primary affiliation')}`;
+                    button.addEventListener('click', function () {
+                        addSelectedUser(item);
+                        searchInput.value = '';
+                        resultsBox.classList.remove('show');
+                    });
+                    resultsBox.appendChild(button);
+                });
+
+                resultsBox.classList.add('show');
+            }
+
             searchInput.addEventListener('input', function () {
-                const query = searchInput.value.trim().toLowerCase();
+                const query = searchInput.value.trim();
+                clearTimeout(timerId);
 
-                optionRows.forEach(function (row) {
-                    const text = row.getAttribute('data-user-option') || '';
-                    row.style.display = text.includes(query) ? 'flex' : 'none';
-                });
+                if (query.length < 2) {
+                    resultsBox.classList.remove('show');
+                    return;
+                }
+
+                timerId = setTimeout(function () {
+                    if (activeRequest) {
+                        activeRequest.abort();
+                    }
+
+                    const controller = new AbortController();
+                    activeRequest = controller;
+
+                    fetch(`${searchUrl}?q=${encodeURIComponent(query)}`, {
+                        method: 'GET',
+                        headers: {
+                            'Accept': 'application/json',
+                            'X-Requested-With': 'XMLHttpRequest',
+                        },
+                        signal: controller.signal,
+                    })
+                        .then((response) => response.ok ? response.json() : { data: [] })
+                        .then((payload) => {
+                            if (! controller.signal.aborted) {
+                                renderResults(Array.isArray(payload.data) ? payload.data : []);
+                            }
+                        })
+                        .catch((error) => {
+                            if (error.name !== 'AbortError') {
+                                resultsBox.classList.remove('show');
+                            }
+                        });
+                }, 180);
             });
 
-            selectAllButton.addEventListener('click', function () {
-                optionRows.forEach(function (row) {
-                    if (row.style.display === 'none') {
-                        return;
-                    }
+            selectedList.addEventListener('click', function (event) {
+                const removeBtn = event.target.closest('.js-remove-selected-user');
+                if (! removeBtn) {
+                    return;
+                }
 
-                    const checkbox = row.querySelector('input[type="checkbox"]');
-                    if (checkbox) {
-                        checkbox.checked = true;
-                    }
-                });
+                const row = removeBtn.closest('[data-selected-user-id]');
+                if (row) {
+                    row.remove();
+                    updateCountAndEmptyState();
+                }
             });
 
-            clearAllButton.addEventListener('click', function () {
-                optionRows.forEach(function (row) {
-                    const checkbox = row.querySelector('input[type="checkbox"]');
-                    if (checkbox) {
-                        checkbox.checked = false;
-                    }
+            if (clearAllButton) {
+                clearAllButton.addEventListener('click', function () {
+                    selectedList.querySelectorAll('[data-selected-user-id]').forEach((row) => row.remove());
+                    updateCountAndEmptyState();
                 });
+            }
+
+            document.addEventListener('click', function (event) {
+                if (! container.contains(event.target)) {
+                    resultsBox.classList.remove('show');
+                }
             });
         })();
     </script>
